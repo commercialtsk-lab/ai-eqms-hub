@@ -1032,9 +1032,17 @@ def _norm_field(k):
     k = re.sub(r'\s+', ' ', str(k).upper().strip())
     return FIELD_ALIASES.get(k, k)
 
+# Sheet ke asli field names ka "compact" roop: "C/TKT"->"CTKT", "MR AMT"->"MRAMT".
+# Isse "MR/AMT", "MR-Amt", "C / Tkt", "mr_amt" jaise sab likhne ke dhang pehchane jaate hain.
+_COMPACT_FIELDS = {f.replace("/", "").replace(" ", ""): f for f in KNOWN_FIELDS}
+
 def _canon_field(k):
-    """Gemini ya regex ka kaisa bhi label ho (C/T, Vou, Amt, UPI Ref...) → sheet ka asli field, ya None."""
-    f = _norm_field(k)
+    """Gemini ya regex ka kaisa bhi label ho (C/T, Vou, Amt, UPI Ref, MR/AMT...) → sheet ka asli field, ya None."""
+    raw = str(k or "").upper()
+    compact = re.sub(r'[^A-Z]', '', raw)
+    if compact in _COMPACT_FIELDS:
+        return _COMPACT_FIELDS[compact]
+    f = _norm_field(raw)
     if f in KNOWN_FIELDS:
         return f
     g = _label_to_field(k)
@@ -1144,6 +1152,14 @@ Understand fields by their real-world meaning. Interpret the sender's wording fi
 - OSOP: capture station, date, amount and unit only when stated.
 - Goods/IWOW: understand both sentence-style and key-value reports. Capture origin, destination, wagon count, wagon type, commodity, line(s), placement time/date, party, weight, freight and remarks wherever stated. Commodity and station names are not limited to the supplied examples. Preserve all meaningful details. If multiple lines belong to the same placement, combine them only when the context clearly shows they are one placement; otherwise keep separate entries.
 - Remarks should preserve the actual cause/status in concise, clear lowercase English. Do not add a cause or status that the sender did not state.
+
+HOW TO THINK (principles, not a vocabulary list)
+- Read each line like a colleague at the station would. Decide what the number IS (count, rupees, cancelled, refund, digital, cash) from the label's meaning, its spelling, its position in the sequence and the arithmetic with the other values. A misspelt label (for example NAT CASH, Tick, Psg, Aount) means what it obviously means.
+- One label can carry TWO values separated by a slash or similar (T/P 29/46 means tickets 29 and passengers 46; a cancel pair 01/01 means cancelled tickets 1 and cancelled passengers 1). Always split such a pair into the two proper fields.
+- A slash or dash inside a label (MR/AMT, C/TKT, TOTAL/CASH) is only writing style. MR is the count of MRs, MR AMT is the rupee amount of those MRs. "Total/Cash" beside a separate digital line is the cash collection; treat a figure as a grand total only when it equals the sum of the other collections.
+- NIL / NILL / - / blank means zero: leave that field out.
+- OUTPUT KEYS ARE FIXED. You may understand any wording, but you must write each result only under the exact keys of the OUTPUT CONTRACT. Never copy the sender's own label as a key.
+- FINAL CHECK before answering: go through the source line by line. Every line that carries a number must be either placed in a field or deliberately ignored (a date, a grand total that only repeats the sum, a serial number). If a line is neither, you misread it - read it again. Then confirm every key you used exists in the contract.
 
 Use common sense as a guide, not as a rigid rule. For example, passenger count is often at least ticket count, but unusual values can be genuine; do not alter them solely to satisfy a general expectation. Likewise, do not discard a value merely because it is unusual. Prefer the interpretation best supported by the message as a whole.
 
@@ -1438,13 +1454,19 @@ def call_gemini(msg, sender="", ts="", hint=None, thinking=0, review=""):
 # ==============================================
 # POST-PROCESSING + FALLBACKS
 # ==============================================
-def _clean_fields(vals):
+def _clean_fields(vals, rejected=None):
+    """Gemini ke fields ko sheet ke asli fields me badlo. Jo field samajh na aaye wo chupchap gira nahi dete:
+    `rejected` list me likh dete hain taaki review pass Gemini se use theek karwa sake."""
     out = {}
     if not isinstance(vals, dict):
         return out
     for k, v in vals.items():
         f = _canon_field(k)
         n = _clean_num(v)
+        is_pair = isinstance(v, str) and bool(re.fullmatch(r'\s*\d+\s*[/&,]\s*\d+\s*', v))
+        zeroish = bool(re.fullmatch(r'(?i)\s*(nil+|none|null|n/?a|-+|0+(?:\.0+)?)\s*', str(v)))
+        if rejected is not None and v not in (None, "") and not zeroish and (f is None or n is None or is_pair):
+            rejected.append(f"{k} = {v}")
         if f is None or n is None:
             continue
         if f == "REF" and f in out:
@@ -1474,7 +1496,10 @@ def apply_post_processing(data, msg, hint=None, autoclassify=True):
                 print(f"ℹ️ Station '{st}' unresolved → hint {hint} use kiya")
             if not code:
                 continue
-            cleaned = _clean_fields(vals)
+            rej = []
+            cleaned = _clean_fields(vals, rej)
+            if rej:
+                data.setdefault("_rejected", []).extend(f"{code}: {x}" for x in rej)
             if code in out:
                 for k, v in cleaned.items():
                     out[code][k] = out[code].get(k, 0) + v if k == "REF" else v
@@ -1582,7 +1607,7 @@ _FIELD_PATTERNS = [
     ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?$'),
     ("VCH",    r'^(VCH|VOU\w*|VOUCHER\w*)$'),
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
-    ("MR AMT", r'^MR\s*(AMT|AMOUNT)$'),
+    ("MR AMT", r'^MR\s*/?\s*(AMT|AMOUNT)$'),
     ("MR",     r'^MR$'),
     ("UPI",    r'^(E\s*/?\s*CAS\w*|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
     ("NET",    r'^(NET\s*CASH|NETCASH|NET|CASH|(NET|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|J\s*/?\s*(AMOUNT|AMT))$'),
@@ -1685,9 +1710,21 @@ def _line_fields(line, prev_in=None):
         num = _to_float(raw)
         if num is None:
             continue
+        # "T/P- 29/46" ya "C/Tkt=01/01": ek label ke saath 'a/b' jodi (pehla = tickets, doosra = passengers)
+        pair = re.match(r'\s*[/&]\s*(-?\d[\d,]*(?:\.\d+)?)', line[m.end():])
+        pnum = _to_float(pair.group(1)) if pair else None
+        lab_c = _clean_label(label)
+        if pnum is not None and lab_c in ("T/P", "TP", "T P", "TKT/PASS", "TKT/PSG", "T/PASS", "T/PSG", "TKT/PS"):
+            out.append(("TKT", num))
+            out.append(("PASS", pnum))
+            prev = "PASS"
+            continue
         fld = _label_to_field(label)
         if fld:
             out.append((fld, num))
+            if fld == "C/TKT" and pnum is not None:
+                out.append(("C/PASS", pnum))
+                fld = "C/PASS"
             prev = fld
             continue
         role = _amount_role(label, prev)
@@ -2632,6 +2669,18 @@ def _prepare_gemini(data, body, hint):
         "unmapped": d.get("unmapped") if isinstance(d.get("unmapped"), list) else [],
     }
     d = apply_post_processing(d, body, hint, autoclassify=False)
+    # Sheet-layout ki majboori: GROUP B stations (SRPN, GOM, BDLN...) ke sheet me sirf UTS columns hain.
+    # Agar message me PRS shabd hi nahi hai aur Gemini ne inka data 'prs' me rakha, to wo UTS hi hai.
+    if not re.search(r'\bPRS\b', str(body or ""), re.I):
+        for st in list(d["prs"].keys()):
+            if st in GROUP_B_SET:
+                vals = d["prs"].pop(st) or {}
+                merged = dict(vals)
+                merged.update(d["uts"].get(st) or {})
+                for k in [k for k in merged if k in PRS_ONLY_FIELDS]:
+                    del merged[k]
+                d["uts"][st] = merged
+                print(f"ℹ️ {st}: sheet me sirf UTS columns hain aur message me PRS likha nahi → UTS me rakha")
     # Merge only clearly identical goods placements; never fill missing Gemini fields
     # from a regex interpretation.
     d["goods"] = _merge_goods(d.get("goods") or [])
@@ -2718,6 +2767,9 @@ def _fmtn(v):
 def _quality_issues(d, body=""):
     """Final data me jo cheez ghalat/adhoori lagti hai uski list (reply me dikhti hai, aur Gemini se review karwane ka karan banti hai)."""
     issues = []
+    # Jo key/value Gemini ne di par sheet ke kisi field se match nahi hui (ya 'a/b' jodi thi) — chupchap girne nahi dete
+    for x in (d.get("_rejected") or []):
+        issues.append(f"{x} — ye key/value kisi valid field me place nahi hui (valid keys use karo; 'a/b' jodi ko do fields me todo)")
     for kind in ("prs", "uts"):
         for st, f in (d.get(kind) or {}).items():
             if not isinstance(f, dict) or not f:
@@ -2728,6 +2780,13 @@ def _quality_issues(d, body=""):
                 issues.append(f"{st} {kind.upper()}: TKT {_fmtn(f['TKT'])} mila par PASS (passengers) nahi mila")
             elif "TKT" in f and "PASS" in f and f["PASS"] < f["TKT"]:
                 issues.append(f"{st} {kind.upper()}: PASS ({_fmtn(f['PASS'])}) TKT ({_fmtn(f['TKT'])}) se kam hai — check karein")
+            if ("C/TKT" in f) != ("C/PASS" in f):
+                issues.append(f"{st} {kind.upper()}: C/TKT aur C/PASS dono hone chahiye, sirf ek mila")
+            if kind == "uts" and st not in SMALL_STATIONS:
+                if f.get("MR") and "MR AMT" not in f:
+                    issues.append(f"{st} UTS: MR count mila par MR AMT (rupees) nahi mila")
+                if f.get("MR AMT") and "MR" not in f:
+                    issues.append(f"{st} UTS: MR AMT mila par MR count nahi mila")
     for g in d.get("goods") or []:
         lab = f"IWOW {g.get('from_stn') or '?'}→{g.get('to_stn') or '?'} {g.get('wagons') if g.get('wagons') is not None else '?'}W"
         for key, nm in (("commodity", "commodity"), ("line", "line no"), ("placement_time", "placement time"), ("wagons", "wagons")):
@@ -2807,6 +2866,10 @@ def _unmapped_notes(items, d):
         out.append(f"Gemini ne ye place nahi kiya: {s[:80]}")
     return out
 
+_VALID_KEYS_NOTE = ("\nUse ONLY these exact keys. PRS: TKT, PASS, C/TKT, C/PASS, REF, NET, VCH, POS, UPI. "
+                    "UTS: PF, TKT, PASS, NET, MR, MR AMT, UPI. Never copy the sender's own label as a key - translate its "
+                    "meaning into one of these keys. A pair written like 29/46 is two separate values: split it into the two proper fields.")
+
 def _review_note(best, issues, miss, cov, unplaced=None, um=None):
     probs = list(issues)
     for x in (unplaced or []):
@@ -2819,9 +2882,9 @@ def _review_note(best, issues, miss, cov, unplaced=None, um=None):
         probs.append(f"only {cov:.0%} of the big numbers in the message were used")
     prev = json.dumps({k: best.get(k) for k in ("prs", "uts", "osop", "goods")}, default=str)
     return ("\n\n[REVIEW - this block is NOT part of the message] An earlier reading of this message was:\n" + prev +
-            "\nProblems found by the checker:\n- " + "\n- ".join(probs) +
+            "\nProblems found by the checker:\n- " + "\n- ".join(probs) + _VALID_KEYS_NOTE +
             "\nRe-read the WHOLE message line by line. Understand every label by MEANING (typos, abbreviations, Hinglish and odd "
-            "spellings are normal - e.g. Tick = tickets, Digi / D/cash = digital UPI collection). Fix every problem and return the "
+            "spellings are normal - e.g. Tick = tickets, Digi / D/cash = digital UPI collection, NAT CASH = net cash). Fix every problem and return the "
             "COMPLETE corrected JSON (all stations, all goods). Anything you truly cannot place goes into \"unmapped\".")
 
 def extract_block(body, sender="", ts="", use_gemini=True):
@@ -3438,4 +3501,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
-# ===== END OF app.py (3532 lines) — agar ye line nahi dikhti to file adhoori copy hui hai =====
+# ===== END OF app.py =====
