@@ -26,7 +26,8 @@ from gspread.utils import rowcol_to_a1
 from google.oauth2.service_account import Credentials
 from flask import Flask, request, jsonify
 
-# Render par IPv6 route aksar black-hole hota hai
+# Render par IPv6 route aksar black-hole hota hai: Gemini/Google ke kai IPv6 addresses ek-ek karke try hote hain aur
+# har ek par poora timeout lagta hai → message minuton atka rehta tha. Isliye sirf IPv4.
 if os.environ.get("FORCE_IPV4", "1") != "0":
     try:
         import socket as _socket
@@ -41,7 +42,7 @@ try:
 except Exception:
     _GRequest = None
 
-try:
+try:                                   # logs turant dikhein (Render par stdout warna 8KB bharne par hi flush hota hai)
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
 except Exception:
@@ -58,37 +59,41 @@ SHEET_NAME = os.environ.get("GOOGLE_SHEET_NAME", "") or os.environ.get("SHEET_NA
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "") or os.environ.get("SECRET_TOKEN", "")
 WHATSAPP_TOKEN = (os.environ.get("META_TOKEN") or os.environ.get("WHATSAPP_TOKEN")
                   or os.environ.get("BOT_TOKEN") or "")
+# NOTE: ye sirf fallback hai. Asli reply ke liye webhook payload ka
+# metadata.phone_number_id use hota hai (wahi sahi ID hoti hai).
 PHONE_NUMBER_ID = (os.environ.get("PHONE_NUMBER_ID") or os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip()
 
 GOOGLE_CREDENTIALS_B64 = os.environ.get("GOOGLE_CREDENTIALS_B64", "")
 GOOGLE_CREDENTIALS_STR = os.environ.get("GOOGLE_CREDENTIALS", "")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_REVIEW_MODEL = os.environ.get("GEMINI_REVIEW_MODEL", "gemini-2.5-pro")
+GEMINI_REVIEW_MODEL = os.environ.get("GEMINI_REVIEW_MODEL", "gemini-2.5-pro")   # review pass ke liye bada model (na mile to normal model)
 GEMINI_THINK_FAST = int(os.environ.get("GEMINI_THINK_FAST", "1024"))
 GEMINI_THINK_DEEP = int(os.environ.get("GEMINI_THINK_DEEP", "8192"))
 GEMINI_MAX_OUT = int(os.environ.get("GEMINI_MAX_OUT", "32768"))
-GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "45"))
+GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "45"))               # read timeout (seconds)
 GEMINI_CONNECT_TIMEOUT = int(os.environ.get("GEMINI_CONNECT_TIMEOUT", "8"))
-GEMINI_TOTAL_BUDGET = int(os.environ.get("GEMINI_TOTAL_BUDGET", "70"))
+GEMINI_TOTAL_BUDGET = int(os.environ.get("GEMINI_TOTAL_BUDGET", "70"))     # ek Gemini call ka kul time; phir rule-parser
+# primary model fail/overload ho to ye models try hote hain (comma separated)
 GEMINI_FALLBACK_MODELS = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash")
 GOOGLE_TIMEOUT = int(os.environ.get("GOOGLE_TIMEOUT", "30"))
-PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "120"))
-LEASE_SECS = int(os.environ.get("LEASE_SECS", "100"))
-SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "75"))
-EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", "150"))
-STUCK_WARN_SECS = int(os.environ.get("STUCK_WARN_SECS", "40"))
+PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "120"))  # lock ke liye max intezaar
+LEASE_SECS = int(os.environ.get("LEASE_SECS", "100"))                       # lock itne sec baad apne aap chhoot jaata hai (renew na ho to)
+SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "75"))            # ek sheet-update ka hard deadline
+EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", "150"))             # ek message ki parsing ka hard deadline
+STUCK_WARN_SECS = int(os.environ.get("STUCK_WARN_SECS", "40"))              # itne sec se zyada chalne wala kaam 🚨 STUCK log hoga
 WATCHDOG_INTERVAL = float(os.environ.get("WATCHDOG_INTERVAL", "15"))
 RECENT_LOG = deque(maxlen=40)
-BATCH_WINDOW = float(os.environ.get("BATCH_WINDOW_SECS", "3"))
+# Ek saath kai message forward hon: 3 sec ruk kar ek group (batch) me process, ek hi reply
+BATCH_WINDOW = float(os.environ.get("BATCH_WINDOW_SECS", "3"))      # 0 = batching band
 BATCH_MAX_WAIT = float(os.environ.get("BATCH_MAX_WAIT_SECS", "15"))
-MSG_WORKERS = int(os.environ.get("MSG_WORKERS", "3"))
-GEMINI_MIN_INTERVAL = float(os.environ.get("GEMINI_MIN_INTERVAL", "0"))
-GEMINI_ADAPT_INTERVAL = float(os.environ.get("GEMINI_ADAPT_INTERVAL", "6.5"))
-REPLY_GAP = float(os.environ.get("REPLY_GAP_SECS", "2"))
+MSG_WORKERS = int(os.environ.get("MSG_WORKERS", "3"))                # ek saath kitne batch/message process hon
+GEMINI_MIN_INTERVAL = float(os.environ.get("GEMINI_MIN_INTERVAL", "0"))   # Gemini calls ke beech min seconds (0 = bina limit)
+GEMINI_ADAPT_INTERVAL = float(os.environ.get("GEMINI_ADAPT_INTERVAL", "6.5"))  # 429 aane ke baad 10 min tak itna gap
+REPLY_GAP = float(os.environ.get("REPLY_GAP_SECS", "2"))             # WhatsApp replies ke beech gap
 GEMINI_PARALLEL = int(os.environ.get("GEMINI_PARALLEL", "4"))
 COVERAGE_MIN = float(os.environ.get("COVERAGE_MIN", "0.55"))
-SEND_REPLY = os.environ.get("SEND_REPLY", "0") != "0"
+SEND_REPLY = os.environ.get("SEND_REPLY", "0") != "0"  # default OFF — no WhatsApp auto-replies
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v20.0")
 
 SHEET_LOCK_FILE = "/tmp/sheet_update.lock"
@@ -96,11 +101,13 @@ OSOP_LOCK_FILE = "/tmp/osop_update.lock"
 IWOW_LOCK_FILE = "/tmp/iwow_update.lock"
 IWOW_GRACE_HOUR = int(os.environ.get("IWOW_GRACE_HOUR", "2"))
 IWOW_CORE_COLS = (2, 5, 6, 11, 12)
-IWOW_REMARK_COL = 24
-IWOW_ZERO_COL = 7
-IWOW_DATE_FMT = "%d-%m-%y"
+IWOW_REMARK_COL = 24   # column X
+IWOW_ZERO_COL = 7       # column G: har nayi IWOW row me 0 likha jaata hai
+IWOW_DATE_FMT = "%d-%m-%y"   # IWOW me date 26-11-26 jaisi likhi jaati hai
 
 class LeaseLock:
+    """Ek time par ek kaam. Par holder atak jaye to lease (LEASE_SECS) khatam hote hi lock apne aap chhoot jaata hai,
+    taaki ek atka hua kaam baaki messages ko hamesha ke liye na roke. Holder ka naam/samay log me dikhta hai."""
     def __init__(self):
         self._cv = threading.Condition()
         self._owner = None
@@ -250,23 +257,27 @@ UTS_COLS_NU = {
     "MR": 19, "MR AMT": 20, "UPI": 21
 }
 
+# ---- Sheet ke special blocks (UTS&PRS tab) ----
+# GROUP A: station naam C36:C47 me, data sirf D (TKT), E (PASS), I (NET), L (UPI) me
 GROUP_A_STATIONS = ["CGF", "DMGN", "TNGN", "NSBG", "KOWN", "NCH", "CMA", "KXL", "BBGN", "BLMR", "NMGY", "KRHT"]
 GROUP_A_COLS = {"TKT": 4, "PASS": 5, "NET": 9, "UPI": 12}
-GROUP_A_NAME_COLS, GROUP_A_ROWS, GROUP_A_LABEL = (3, 2), (36, 47), "C36:C47"
+GROUP_A_NAME_COLS, GROUP_A_ROWS, GROUP_A_LABEL = (3, 2), (36, 47), "C36:C47"   # naam Column C me (B bhi chalega)
 
+# GROUP B: station naam M31:M47 me; UTS data N (PF) aur P:U (P=TKT, Q=PASS, R=NET, S=MR, T=MR AMT, U=UPI) me, usi row me
 GROUP_B_STATIONS = ["LBI", "BGND", "LMY", "SRPN", "SMCP", "TQM", "GOM", "BDLN", "CKW", "LHL",
                     "DKM", "PNT", "TII", "LXA", "SFR", "SLX", "NMT"]
 GROUP_B_COLS = {"PF": 14, "TKT": 16, "PASS": 17, "NET": 18, "MR": 19, "MR AMT": 20, "UPI": 21}
 GROUP_B_NAME_COLS, GROUP_B_ROWS, GROUP_B_LABEL = (13,), (31, 47), "M31:M47"
+# Column C ke baaki stations (ROING, TEZU...) ka mapping
 C_COL_UTS_MAP = {"TKT": 4, "PASS": 5, "NET": 9, "UPI": 12, "PF": 8, "MR": 19, "MR AMT": 20}
 
-SMALL_STATIONS = set(GROUP_A_STATIONS)
+SMALL_STATIONS = set(GROUP_A_STATIONS)   # in stations me MR hota hi nahi
 GROUP_A_SET = set(GROUP_A_STATIONS)
 GROUP_B_SET = set(GROUP_B_STATIONS)
 
 NEGATIVE_ALLOWED_FIELDS = {"NET"}
-PRS_ONLY_FIELDS = {"C/TKT", "C/PASS", "VCH", "POS", "REF"}
-UTS_ONLY_FIELDS = {"PF", "MR", "MR AMT"}
+PRS_ONLY_FIELDS = {"C/TKT", "C/PASS", "VCH", "POS", "REF"}   # UTS me ye columns hote hi nahi
+UTS_ONLY_FIELDS = {"PF", "MR", "MR AMT"}                     # PRS me ye columns nahi
 CONTAINER_WAGON_CODES = {"BLC", "BFKN", "BLL", "BLH", "BLCN", "BLCA", "BLLA", "CFN", "CONTR", "CONT"}
 
 FIELD_ALIASES = {
@@ -276,14 +287,13 @@ FIELD_ALIASES = {
     "MRAMT": "MR AMT", "MR_AMT": "MR AMT",
     "REFUND": "REF", "RFD": "REF",
     "ECASH": "UPI", "E CASH": "UPI", "UPI QR": "UPI", "QR": "UPI",
-    "NET CASH": "NET", "CASH": "NET", "NAT CASH": "NET", "NATCASH": "NET",
-    "PLATFORM": "PF", "PF TKTS": "PF", "PF TKT": "PF", "PF TICKETS": "PF",
+    "NET CASH": "NET", "CASH": "NET",
+    "PLATFORM": "PF",
     "C/T": "C/TKT", "C/P": "C/PASS", "CT": "C/TKT", "CP": "C/PASS",
     "C/TK": "C/TKT", "C/PS": "C/PASS",
     "VOU": "VCH", "VOUCHER": "VCH", "VOUCHERS": "VCH",
     "AMT": "NET", "AMOUNT": "NET",
-    "POS REF": "REF", "UPI REF": "REF", "QR REF": "REF", "UPI RFD": "REF", "POS RFD": "REF",
-    "RFD CASH": "REF", "CASH RFD": "REF", "RFD": "REF",
+    "POS REF": "REF", "UPI REF": "REF", "QR REF": "REF",
 }
 KNOWN_FIELDS = set(PRS_COLS) | set(UTS_COLS_NU)
 
@@ -318,6 +328,7 @@ def abbreviate_commodity(comm):
 _REMARK_KW = re.compile(r'\b(UNLOAD\w*|RAIN\w*|DELAY\w*|DETAIN\w*|STARTED|COMPLET\w*|PENDING|LABOU?R|SHORTAGE|WAITING|STRIKE|BANDH|FLOOD\w*|HEAVY|DUE TO|CLEARED|PROGRESS|TRUCKS?|HOLD\w*)\b', re.I)
 
 def clean_remark(text):
+    """Remark ko chhota, chhote akshar (lowercase) aur saaf English me karo (sheet column X)."""
     t = str(text or "").strip()
     if not t:
         return ""
@@ -330,6 +341,7 @@ def clean_remark(text):
     return t[:120].strip(" ;,.")
 
 def _commodity_with_party(commodity, party):
+    """Party me FCI likha ho to WHEAT → FCI/W, RICE → FCI/R."""
     c = abbreviate_commodity(commodity)
     if re.search(r'\bFCI\b', str(party or "").upper()):
         if c == "WHEAT":
@@ -411,17 +423,21 @@ def resolve_station(name, quiet=False):
     return None
 
 # ==============================================
-# PROCESSED MESSAGE IDs
+# META RETRY PROTECTION + LOCKS
+# ==============================================
+# ==============================================
+# PROCESSED MESSAGE IDs — Google Sheet backed (survives everything)
 # ==============================================
 PROCESSED_MSG_IDS = {}
-_PENDING_MSG_IDS = set()
+_PENDING_MSG_IDS = set()  # IDs being processed; not persisted until successful completion
 _PROC_LOCK = threading.Lock()
-_PROCESSED_MAX_AGE = 5 * 24 * 3600
+_PROCESSED_MAX_AGE = 5 * 24 * 3600   # 5 din
 _PROCESSED_LOADED = False
-_PROCESSED_SHEET_TAB = "BotMeta"
+_PROCESSED_SHEET_TAB = "BotMeta"     # yeh tab automatically banega
 _PROCESSED_CELL = "A1"
 
 def _get_meta_ws():
+    """BotMeta tab laao (nahi hai to bana do)."""
     try:
         sh = get_spreadsheet()
         if not sh:
@@ -429,10 +445,11 @@ def _get_meta_ws():
         try:
             return get_ws(sh, _PROCESSED_SHEET_TAB)
         except Exception:
+            # tab nahi hai → banao
             try:
                 ws = gs_retry(sh.add_worksheet, title=_PROCESSED_SHEET_TAB, rows=10, cols=3)
                 gs_retry(ws.update, _PROCESSED_CELL, [["{}"]])
-                print(f"✅ '{_PROCESSED_SHEET_TAB}' tab banaya")
+                print(f"✅ '{_PROCESSED_SHEET_TAB}' tab banaya (processed message IDs ke liye)")
                 return ws
             except Exception as e:
                 print(f"⚠️ BotMeta tab nahi bana paya: {e}")
@@ -442,6 +459,7 @@ def _get_meta_ws():
         return None
 
 def _load_processed():
+    """Google Sheet se processed message IDs load karo."""
     global _PROCESSED_LOADED
     if _PROCESSED_LOADED:
         return
@@ -463,11 +481,13 @@ def _load_processed():
     _PROCESSED_LOADED = True
 
 def _save_processed():
+    """Processed IDs ko Google Sheet me save karo."""
     try:
         now = time.time()
         with _PROC_LOCK:
             cleaned = {k: v for k, v in PROCESSED_MSG_IDS.items() if now - v < _PROCESSED_MAX_AGE}
             if len(cleaned) > 1500:
+                # sabse naye 1500 rakho
                 cleaned = dict(sorted(cleaned.items(), key=lambda x: x[1], reverse=True)[:1500])
             PROCESSED_MSG_IDS.clear()
             PROCESSED_MSG_IDS.update(cleaned)
@@ -480,6 +500,7 @@ def _save_processed():
         print(f"⚠️ processed IDs save fail: {e}")
 
 def already_processed(msg_id):
+    """True -> completed or currently in-flight; new IDs are only marked pending."""
     if not msg_id:
         return False
     _load_processed()
@@ -494,6 +515,7 @@ def already_processed(msg_id):
     return False
 
 def _finish_message_id(msg_id, success):
+    """Persist an ID only after extraction and all requested sheet writes succeed."""
     if not msg_id:
         return
     with _PROC_LOCK:
@@ -503,7 +525,7 @@ def _finish_message_id(msg_id, success):
     if success:
         _save_processed()
     else:
-        print(f"↩️ Message ID {msg_id}: processing incomplete — ID save nahi hui")
+        print(f"↩️ Message ID {msg_id}: processing incomplete — ID save nahi hui; dobara process ho sakta hai")
 
 def _processing_succeeded(summary):
     text = str(summary or "")
@@ -512,7 +534,7 @@ def _processing_succeeded(summary):
     return True
 
 # ==============================================
-# TRACKER + DEADLINE + WATCHDOG
+# KAAM TRACKER + HARD DEADLINE + WATCHDOG (har atka hua kaam log me dikhe)
 # ==============================================
 _OPS = {}
 _OPS_LOCK = threading.Lock()
@@ -523,6 +545,7 @@ class _Cancelled(Exception):
     pass
 
 def op_check_cancel():
+    """Deadline cross kar chuke (zombie) kaam ko sheet me likhne se roko."""
     ev = getattr(_tls, "cancel", None)
     if ev is not None and ev.is_set():
         raise _Cancelled("deadline nikal chuki — likha nahi")
@@ -548,6 +571,8 @@ def _thread_stack(ident):
         return f"(stack nahi mila: {e})"
 
 def run_with_deadline(name, fn, args=(), timeout=60):
+    """fn ko alag thread me chalao. timeout tak na ho to: stack log karo, kaam ko cancel mark karo, TimeoutError uthao.
+    (Python thread ko maar nahi sakta, par cancel flag se wo baad me sheet me kuch likh nahi paata.)"""
     box = {}
     cancel = threading.Event()
     def target():
@@ -563,7 +588,7 @@ def run_with_deadline(name, fn, args=(), timeout=60):
     t.join(timeout)
     if t.is_alive():
         cancel.set()
-        print(f"🚨 '{name}' {timeout}s me poora nahi hua ({time.time() - t0:.0f}s) — ye kaam atka hai.\n{_thread_stack(t.ident)}")
+        print(f"🚨 '{name}' {timeout}s me poora nahi hua ({time.time() - t0:.0f}s) — ye kaam atka hai. Wo yahan ruka hai:\n{_thread_stack(t.ident)}")
         try:
             reset_caches()
         except Exception:
@@ -589,16 +614,17 @@ def _watchdog():
                     with _OPS_LOCK:
                         if oid in _OPS:
                             _OPS[oid]["warned"] = level
-                    print(f"🚨 STUCK: '{o['name']}' {age:.0f}s se chal raha hai (thread {o['tname']}).\n{_thread_stack(o['ident'])}")
+                    print(f"🚨 STUCK: '{o['name']}' {age:.0f}s se chal raha hai (thread {o['tname']}). Wo yahan ruka hai:\n{_thread_stack(o['ident'])}")
             holder = PROCESS_LOCK.info()
             if holder and holder["held_for"] > STUCK_WARN_SECS and now - _LAST_LOCK_WARN[0] > 60:
                 _LAST_LOCK_WARN[0] = now
-                print(f"🚨 Sheet lock '{holder['label']}' {holder['held_for']:.0f}s se pakda hua hai")
+                print(f"🚨 Sheet lock '{holder['label']}' {holder['held_for']:.0f}s se pakda hua hai (lease bacha {holder['lease_left']:.0f}s)")
         except Exception as e:
             print(f"⚠️ watchdog error: {e}")
 
 @contextlib.contextmanager
 def file_lock(path, timeout=3):
+    """Cross-process lock; kisi ke hamesha na chhodne par bhi max `timeout` sec baad aage badh jaata hai."""
     f = open(path, "w")
     locked = False
     try:
@@ -610,7 +636,7 @@ def file_lock(path, timeout=3):
                 break
             except OSError:
                 if time.time() - t0 > timeout:
-                    print(f"⚠️ file_lock timeout ({path})")
+                    print(f"⚠️ file_lock timeout ({path}) — bina lock ke aage badh rahe hain")
                     break
                 time.sleep(0.1)
         yield
@@ -680,6 +706,7 @@ _CREDS = None
 
 if _GRequest is not None:
     class _TimedRequest(_GRequest):
+        """Token refresh bhi chhote timeout ke saath (default 120s x retries me message atak jaata tha)."""
         def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
             return super().__call__(url, method=method, body=body, headers=headers, timeout=(8, 20), **kwargs)
 
@@ -712,6 +739,7 @@ def _get_gc(force=False):
         _CREDS = creds
         _ensure_token_fresh()
         _GC = gspread.authorize(creds)
+        # Koi Sheets call hamesha ke liye atak kar baaki messages na roke: connect 10s, read GOOGLE_TIMEOUT s
         for tmo in ((8, GOOGLE_TIMEOUT), GOOGLE_TIMEOUT):
             try:
                 _GC.set_timeout(tmo)
@@ -722,6 +750,7 @@ def _get_gc(force=False):
                     break
                 except Exception:
                     pass
+        # Render par idle ke baad purani (stale) keep-alive connection black-hole ho jaati hai → har call nayi connection se
         try:
             sess = getattr(_GC, "session", None) or getattr(getattr(_GC, "http_client", None), "session", None)
             if sess is not None:
@@ -750,10 +779,10 @@ def gs_retry(fn, *args, **kwargs):
                 continue
             raise
         except getattr(gspread.exceptions, "GSpreadException", ()):
-            raise
+            raise                                   # WorksheetNotFound etc — caller khud sambhalta hai
         except (TypeError, ValueError, KeyError, AttributeError, IndexError):
-            raise
-        except Exception as e:
+            raise                                   # programming / signature errors (retry se theek nahi honge)
+        except Exception as e:                      # network, timeout, auth-transport — dobara try
             last = e
             print(f"⚠️ Sheets call transient error ({type(e).__name__}): {e} — retry {attempt + 1}/3")
             if attempt >= 2:
@@ -819,6 +848,9 @@ def get_sheet():
         return None
 
 def get_station_map(sheet, all_values=None):
+    """
+    Stations row 3 se start hote hain (B3 = DBRT, B5 = NTSK etc.)
+    """
     m = {}
     if all_values is None:
         try:
@@ -837,8 +869,10 @@ def get_station_map(sheet, all_values=None):
         if code:
             m.setdefault(code, info)
 
+    # Normal stations: Column B, row 3 se. (Group A / Group B ke stations alag se, apne fixed block me dhundhe jaate hain)
     for i in range(2, min(60, len(all_values))):
         add(all_values[i][1] if len(all_values[i]) > 1 else "", i + 1, "B")
+    # Column C ke stations (ROING, TEZU jaise) rows 30-55
     for i in range(29, min(55, len(all_values))):
         add(all_values[i][2] if len(all_values[i]) > 2 else "", i + 1, "C")
 
@@ -976,6 +1010,7 @@ _LEAD_PREFIX_RE = re.compile(
     r'^(?:(?:EARNINGS?|REVENUE|REPORT|DATA|UTS|PRS|PMS|STN|STATION|OF|FROM|FOR)\s+)*')
 
 def _leading_station(line):
+    """Line station se shuru hoti ho (jaise 'Gom n/p 442 ...', 'UTS-BDLN', 'Earnings Of NTSK') to uska code."""
     up = re.sub(r'[^A-Z0-9]+', ' ', str(line or "").upper()).strip()
     up = _LEAD_PREFIX_RE.sub('', up).strip()
     if not up:
@@ -997,9 +1032,12 @@ def _norm_field(k):
     k = re.sub(r'\s+', ' ', str(k).upper().strip())
     return FIELD_ALIASES.get(k, k)
 
+# Sheet ke asli field names ka "compact" roop: "C/TKT"->"CTKT", "MR AMT"->"MRAMT".
+# Isse "MR/AMT", "MR-Amt", "C / Tkt", "mr_amt" jaise sab likhne ke dhang pehchane jaate hain.
 _COMPACT_FIELDS = {f.replace("/", "").replace(" ", ""): f for f in KNOWN_FIELDS}
 
 def _canon_field(k):
+    """Gemini ya regex ka kaisa bhi label ho (C/T, Vou, Amt, UPI Ref, MR/AMT...) → sheet ka asli field, ya None."""
     raw = str(k or "").upper()
     compact = re.sub(r'[^A-Z]', '', raw)
     if compact in _COMPACT_FIELDS:
@@ -1022,9 +1060,13 @@ def normalize_message(text):
             .replace("\r\n", "\n").replace("\r", "\n"))
     text = re.sub(r'(\d)([A-Za-z])', r'\1 \2', text)
     text = re.sub(r'([A-Za-z])(\d)', r'\1 \2', text)
+    # "E-cash", "J-TKT", "UTS-BDLN" → hyphen label ke andar ho to space (warna "cash" akela NET ban jaata hai)
     text = re.sub(r'(?<=[A-Za-z])-(?=[A-Za-z])', ' ', text)
+    # "E - cash", "Net - cash", "Can - tkt" (space wala hyphen) — sirf label ke shabdon ke baad
     text = re.sub(r'(?i)\b(E|DIGI|DIGITAL|NET|T|J|C|P|TOTAL|TTL|CAN|CANCEL|MR|PF|UPI|QR|POS|MISC)\s+[-–—]\s+(?=[A-Za-z])', r'\1 ', text)
+    # "QR -- Amt = 215", "UPI :- Amt 215" → label ke beech ka dash/barabar hata do
     text = re.sub(r'(?i)\b(QR|UPI|E|NET|CASH|TOTAL|TTL|DIGI|DIGITAL|POS)\s*[-–—=:]+\s*(?=(?:AMT|AMOUNT|CASH|REF|RFD)\b)', r'\1 ', text)
+    # "E- cash", "Digi- cash", "Net- cash", "Total- tkt" (dash ke baad space) — label ke shabd ke baad ka dash hata do
     text = re.sub(r'(?i)\b(E|D|DIGI|DIGITAL|NET|TOTAL|TTL|CAN|CANCEL|MR|PF|UPI|QR|POS|MISC)[ \t]*[-–—]+[ \t]*(?=[A-Za-z])', r'\1 ', text)
     text = re.sub(r'\bAOUNT\b', 'AMOUNT', text, flags=re.I)
     text = re.sub(r'\bAMONT\b', 'AMOUNT', text, flags=re.I)
@@ -1063,6 +1105,7 @@ def split_chat_messages(text):
     return blocks
 
 def guess_station_hint(body, sender=""):
+    # Ek message me 2+ station ho to koi ek hint galat data de sakta hai → hint nahi
     if len(_leading_stations(body)) > 1:
         return None
     for pat in [
@@ -1100,14 +1143,27 @@ Use the official station list as a reference for spelling and codes. Recognize s
 
 Understand fields by their real-world meaning. Interpret the sender's wording first; only then map the meaning into the available destination fields:
 - PRS/UTS revenue: ticket counts, passenger counts, cancelled counts, platform tickets, cash collections, digital/UPI collections, refunds, vouchers, POS, MR counts and MR amounts.
-- Natural label interpretation: "T/Tkt", "Tkt", "Tickets", "TKTS" mean ticket count; "T/Pass", "Pass", "Passengers" mean passenger count. "NET CASH", "NAT CASH", "CASH", "CASH NET" refer to net cash collection; "UPI", "Digi", "Digital" refer to digital collection.
-- "PF TKTS", "PF TKT", "PLATFORM", "PF" mean platform tickets.
-- "UPI RFD", "POS RFD", "RFD CASH", "RFD", "REFUND" all mean refund amount → put under REF (sum if multiple).
-- A stated "TOTAL", "GRAND TOTAL" or "TOTAL AMOUNT" is normally a cross-check/subtotal, not a separate collection field.
-- Distinguish cash from digital collection, collection from refund, count from rupee amount.
+- Natural label interpretation: "T/Tkt", "Tkt", "Tickets" and similar expressions mean ticket count; "T/Pass", "Pass", "Passengers" and similar expressions mean passenger count. "NET CASH", "CASH", "CASH NET" and equivalent expressions refer to net cash collection; "UPI", "Digi", "Digital" and equivalent expressions refer to digital collection. These are meaning examples, not an exhaustive vocabulary. Interpret new abbreviations from the full message context.
+- A stated "TOTAL", "GRAND TOTAL" or "TOTAL AMOUNT" is normally a cross-check/subtotal, not a separate collection field. Do not add it to NET or UPI, and do not count it twice. Check whether it equals the sum of cash and digital collections; retain the component collections as the mapped values.
+- Do not require a message to contain the words PRS or UTS if its structure and context clearly identify the report type. If report type cannot be determined, use the strongest contextual evidence and preserve uncertainty in "unmapped".
+- Distinguish cash from digital collection, collection from refund, count from rupee amount, and a section subtotal from an actual field. A grand total that merely repeats the sum of collections is not an additional collection.
+- Interpret abbreviations, misspellings, shorthand, mixed labels and unlabeled continuation values using context. A number must not be copied into multiple fields unless the source clearly represents separate amounts.
+- Respect the actual section/station to which a value belongs. Do not move a value from one station or PRS/UTS section to another just to make the output look complete.
 - OSOP: capture station, date, amount and unit only when stated.
-- Goods/IWOW: capture origin, destination, wagon count, wagon type, commodity, line(s), placement time/date, party, weight, freight and remarks.
-- Remarks should preserve the actual cause/status in concise, clear lowercase English.
+- Goods/IWOW: understand both sentence-style and key-value reports. Capture origin, destination, wagon count, wagon type, commodity, line(s), placement time/date, party, weight, freight and remarks wherever stated. Commodity and station names are not limited to the supplied examples. Preserve all meaningful details. If multiple lines belong to the same placement, combine them only when the context clearly shows they are one placement; otherwise keep separate entries.
+- Remarks should preserve the actual cause/status in concise, clear lowercase English. Do not add a cause or status that the sender did not state.
+
+HOW TO THINK (principles, not a vocabulary list)
+- Read each line like a colleague at the station would. Decide what the number IS (count, rupees, cancelled, refund, digital, cash) from the label's meaning, its spelling, its position in the sequence and the arithmetic with the other values. A misspelt label (for example NAT CASH, Tick, Psg, Aount) means what it obviously means.
+- One label can carry TWO values separated by a slash or similar (T/P 29/46 means tickets 29 and passengers 46; a cancel pair 01/01 means cancelled tickets 1 and cancelled passengers 1). Always split such a pair into the two proper fields.
+- A slash or dash inside a label (MR/AMT, C/TKT, TOTAL/CASH) is only writing style. MR is the count of MRs, MR AMT is the rupee amount of those MRs. "Total/Cash" beside a separate digital line is the cash collection; treat a figure as a grand total only when it equals the sum of the other collections.
+- NIL / NILL / - / blank means zero: leave that field out.
+- OUTPUT KEYS ARE FIXED. You may understand any wording, but you must write each result only under the exact keys of the OUTPUT CONTRACT. Never copy the sender's own label as a key.
+- FINAL CHECK before answering: go through the source line by line. Every line that carries a number must be either placed in a field or deliberately ignored (a date, a grand total that only repeats the sum, a serial number). If a line is neither, you misread it - read it again. Then confirm every key you used exists in the contract.
+
+Use common sense as a guide, not as a rigid rule. For example, passenger count is often at least ticket count, but unusual values can be genuine; do not alter them solely to satisfy a general expectation. Likewise, do not discard a value merely because it is unusual. Prefer the interpretation best supported by the message as a whole.
+
+Before responding, independently review the complete source and check that every meaningful number, station, section and goods detail has been accounted for. Dates, times, serial numbers, line numbers, wagon counts, weights and freight are not revenue merely because they are numeric. Do not force them into revenue fields. Keep ambiguous material in "unmapped" with enough original wording to identify it.
 
 OUTPUT CONTRACT
 Return one valid JSON object only, with these keys:
@@ -1119,7 +1175,7 @@ Return one valid JSON object only, with these keys:
   "unmapped": ["original fragment and why it could not be placed"]
 }
 
-All five keys must always be present. Use empty objects/arrays when nothing is found. Omit optional properties that are not stated. Numbers must be JSON numbers. Normalize times to 24-hour HH:MM when possible. Keep station/commodity/party text uppercase where the schema asks for it. Never output markdown or explanatory text outside JSON.
+All five keys must always be present. Use empty objects/arrays when nothing is found. Omit optional properties that are not stated or cannot reasonably be inferred. Numbers must be JSON numbers, not formatted strings. Normalize times to 24-hour HH:MM when possible. Keep station/commodity/party text uppercase where the schema asks for it. Never output markdown or explanatory text outside JSON.
 
 === CONTEXT ===
 __CTX__
@@ -1137,11 +1193,13 @@ __MSG__
 _GEMINI_SEM = threading.Semaphore(GEMINI_PARALLEL)
 _GEMINI_COOLDOWN_UNTIL = 0.0
 _GEMINI_CD_LOCK = threading.Lock()
+
 _GEMINI_NEXT_SLOT = 0.0
 _GEMINI_ADAPT_UNTIL = 0.0
 _GEMINI_PACE_LOCK = threading.Lock()
 
 def _gemini_note_rate_limited():
+    """429 mila → agle 10 minute tak Gemini calls ek-ek karke thode gap se jayengi (sab ek saath tootne se bachne ke liye)."""
     global _GEMINI_ADAPT_UNTIL
     with _GEMINI_PACE_LOCK:
         _GEMINI_ADAPT_UNTIL = time.time() + 600
@@ -1162,6 +1220,7 @@ def _gemini_pace():
         time.sleep(wait)
 
 def _gemini_wait_cooldown():
+    """429 aane par saare threads milkar thodi der ruk jaate hain (rate limit ko aur na todne ke liye)."""
     while True:
         with _GEMINI_CD_LOCK:
             wait = _GEMINI_COOLDOWN_UNTIL - time.time()
@@ -1201,7 +1260,7 @@ def _gen_config(model, thinking, max_tokens):
     if "2.5" in model:
         budget = thinking
         if "pro" in model and budget == 0:
-            budget = 128
+            budget = 128                              # 2.5-pro me thinking band nahi hoti
         gen["thinkingConfig"] = {"thinkingBudget": budget}
     return gen
 
@@ -1210,6 +1269,8 @@ def _gemini_cooldown_remaining():
         return max(0.0, _GEMINI_COOLDOWN_UNTIL - time.time())
 
 def _gemini_post(prompt, thinking=0, max_tokens=None, deadline=None, first_model=None):
+    """Primary model, fail/overload par fallback models. (response_json, error_text) lautata hai.
+    `deadline` (epoch) ke baad aur koshish nahi — taaki message minuton na atke; rule-parser aage sambhal leta hai."""
     max_tokens = max_tokens or GEMINI_MAX_OUT
     deadline = deadline or (time.time() + GEMINI_TOTAL_BUDGET)
     headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
@@ -1258,7 +1319,7 @@ def _gemini_post(prompt, thinking=0, max_tokens=None, deadline=None, first_model
             low = (res.text or "").lower()
             if code == 429:
                 if "perday" in low.replace(" ", "") or "per day" in low:
-                    break
+                    break                              # roz ka quota khatam → agla model
                 _gemini_note_rate_limited()
                 _gemini_set_cooldown(_retry_delay_seconds(res))
                 continue
@@ -1266,14 +1327,15 @@ def _gemini_post(prompt, thinking=0, max_tokens=None, deadline=None, first_model
                 time.sleep(min(2 ** attempt, 6) + random.random())
                 continue
             if code == 400 and "think" in low and use_thinking:
-                use_thinking = False
+                use_thinking = False                   # is model me thinking setting supported nahi
                 continue
             if code in (401, 403) and mi == 0 and "api key" in low:
-                return None, err
-            break
+                return None, err                       # key hi galat/band hai
+            break                                      # 400/404/other → agla model
     return None, err
 
 def _repair_json(s):
+    """Adhura (truncated) JSON band karne ki koshish."""
     stack, in_str, esc = [], False, False
     for ch in s:
         if in_str:
@@ -1328,7 +1390,7 @@ def _parse_gemini_json(txt):
         return None
     parsed = {str(k).lower(): v for k, v in parsed.items()}
     if not any(k in parsed for k in ("prs", "uts", "osop", "goods")):
-        for v in parsed.values():
+        for v in parsed.values():                    # {"result": {...}} / {"data": {...}} jaisa wrapper
             if isinstance(v, dict):
                 inner = {str(k).lower(): x for k, x in v.items()}
                 if any(k in inner for k in ("prs", "uts", "osop", "goods")):
@@ -1371,6 +1433,7 @@ def call_gemini(msg, sender="", ts="", hint=None, thinking=0, review=""):
                   .replace("__LEGEND__", station_legend)
                   .replace("__MSG__", msg + (review or "")))
         err = ""
+        # 1st: jaisa maanga; agar jawab adhura/khali aaye to 2nd: thinking band (poora token output ke liye)
         deadline = time.time() + GEMINI_TOTAL_BUDGET
         for th in (thinking, 0):
             resp, err = _gemini_post(prompt, th, None, deadline, GEMINI_REVIEW_MODEL if review else None)
@@ -1389,9 +1452,11 @@ def call_gemini(msg, sender="", ts="", hint=None, thinking=0, review=""):
         return None, f"{type(e).__name__}: {e}"
 
 # ==============================================
-# POST-PROCESSING + STRONG FIELD MATCHING
+# POST-PROCESSING + FALLBACKS
 # ==============================================
 def _clean_fields(vals, rejected=None):
+    """Gemini ke fields ko sheet ke asli fields me badlo. Jo field samajh na aaye wo chupchap gira nahi dete:
+    `rejected` list me likh dete hain taaki review pass Gemini se use theek karwa sake."""
     out = {}
     if not isinstance(vals, dict):
         return out
@@ -1443,6 +1508,7 @@ def apply_post_processing(data, msg, hint=None, autoclassify=True):
         return out
     data["prs"] = _fix_station_dict(data.get("prs"))
     data["uts"] = _fix_station_dict(data.get("uts"))
+    # Chhote stations me MR hota hi nahi: agar amount "MR AMT" ban gaya aur NET nahi mila to wo NET hai
     for kind in ("prs", "uts"):
         for st, vals in data[kind].items():
             if st in SMALL_STATIONS and isinstance(vals, dict):
@@ -1494,6 +1560,7 @@ def apply_post_processing(data, msg, hint=None, autoclassify=True):
                 data["uts"][st] = merged
                 del data["prs"][st]
                 print(f"ℹ️ {st}: label na hone se PRS → UTS me move kiya")
+    # UTS me PRS-only columns (VCH, REF, C/TKT, C/PASS, POS) nahi hote; PRS me PF/MR nahi
     for vals in data["uts"].values():
         for k in [k for k in vals if k in PRS_ONLY_FIELDS]:
             del vals[k]
@@ -1534,18 +1601,17 @@ def _merge_goods(entries):
                 ex["remark"] = (str(ex.get("remark") or "").strip() + "; " + r2).strip("; ")
     return [merged[k] for k in order]
 
-# ========== STRONGER FIELD PATTERNS ==========
 _FIELD_PATTERNS = [
     ("C/TKT",  r'^((C|CAN|CNL|CANC)\s*/?\s*(T|TK|TKT|TCKT|TICKET)S?|(CANCEL\w*|CNL|CANC\w*)\s*(T|TK|TKT|TCKT|TICKET)\w*)$'),
     ("C/PASS", r'^((C|CAN|CNL|CANC)\s*/?\s*(P|PS|PSG|PSGR|PASS|PASSENGER)S?|(CANCEL\w*|CNL|CANC\w*)\s*(P|PS|PSG|PSGR|PASS)\w*)$'),
-    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT|CASH))?$'),
+    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?$'),
     ("VCH",    r'^(VCH|VOU\w*|VOUCHER\w*)$'),
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
     ("MR AMT", r'^MR\s*/?\s*(AMT|AMOUNT)$'),
     ("MR",     r'^MR$'),
     ("UPI",    r'^(E\s*/?\s*CAS\w*|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
-    ("NET",    r'^(NET\s*CASH|NETCASH|NAT\s*CASH|NATCASH|NET|CASH|(NET|CASH|NAT)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|J\s*/?\s*(AMOUNT|AMT))$'),
-    ("PF",     r'^(PF|PLATFORM|PLT|P\s*/?\s*TKT|PF\s*/?\s*TKT|PF\s*TKTS?|PF\s*TICKETS?)$'),
+    ("NET",    r'^(NET\s*CASH|NETCASH|NET|CASH|(NET|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|J\s*/?\s*(AMOUNT|AMT))$'),
+    ("PF",     r'^(PF|PLATFORM|PLT|P\s*/?\s*TKT|PF\s*/?\s*TKT)$'),
     ("PASS",   r'^(T\s*/?\s*(PASS|PSG|PSGR|PS)\w*|(TOTAL|TTL)\s*(PASS|PSG|PSGR)\w*|PASS\w*|PSG\w*|PSNG\w*|PAX|P|J\s*/?\s*(PASS|PS)\w*|N\s*/\s*P|NP|NO\s*OF\s*(PASS|PSG)\w*)$'),
     ("TTL",    r'^(TTL|TOTAL|TOT|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT|CASH))$'),
     ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T)$'),
@@ -1560,6 +1626,7 @@ def _clean_label(label):
     return re.sub(r'\s+', ' ', lab).strip()
 
 def _strip_prefix(lab):
+    """Label ke aage station / UTS / PRS / DATE likha ho (jaise 'GOM N/P') to wo hata do."""
     toks = lab.split()
     for i in range(1, len(toks)):
         pre = " ".join(toks[:i])
@@ -1582,7 +1649,7 @@ _FUZZY_WORDS = {
     "VCH": ("VOUCHER", "VOUCHERS"),
     "UPI": ("DIGITAL", "ECASH", "DIGICASH"),
     "PF": ("PLATFORM",),
-    "NET": ("NETCASH", "NATCASH"),
+    "NET": ("NETCASH",),
 }
 _FUZZY_PREFIX = {"T", "J", "TOTAL", "TTL", "NO", "OF", "N"}
 _FUZZY_CANCEL = {"C", "CAN", "CNL", "CANC", "CANCEL", "CANCELLED", "CANCELED"}
@@ -1590,6 +1657,8 @@ _FUZZY_STOP = {"DATE", "TOTAL", "STATION", "GROSS", "AMOUNT", "EARNING", "EARNIN
                "CASH", "TIME", "LINE", "LOAD", "WEIGHT", "FREIGHT", "PARTY", "GRAND"}
 
 def _fuzzy_field(lab):
+    """Spelling galat ho (T/paas, Tickit, Passanger, Refnd...) to sabse paas ke field par le jao.
+    T/ J/ Total/ No of jaise aage ke shabd aur C/ Can/ (cancelled) bhi samajhta hai."""
     import difflib
     toks = [t for t in re.split(r'[/ ]+', str(lab or "").strip()) if t]
     if not toks:
@@ -1618,6 +1687,7 @@ def _fuzzy_field(lab):
     return f
 
 def _amount_role(label, prev):
+    """Akela 'amt/amount' label: MR ke baad → MR AMT, platform ke baad → ignore, warna NET."""
     toks = _strip_prefix(_clean_label(label)).split()
     if not toks or toks[-1] not in _AMT_WORDS:
         return None
@@ -1628,7 +1698,7 @@ def _amount_role(label, prev):
         return "MR AMT"
     if not head and prev == "PF":
         return "SKIP"
-    if not head or set(head) <= {"CASH", "NET", "NAT"}:
+    if not head or set(head) <= {"CASH", "NET"}:
         return "NET"
     return "SKIP"
 
@@ -1640,6 +1710,7 @@ def _line_fields(line, prev_in=None):
         num = _to_float(raw)
         if num is None:
             continue
+        # "T/P- 29/46" ya "C/Tkt=01/01": ek label ke saath 'a/b' jodi (pehla = tickets, doosra = passengers)
         pair = re.match(r'\s*[/&]\s*(-?\d[\d,]*(?:\.\d+)?)', line[m.end():])
         pnum = _to_float(pair.group(1)) if pair else None
         lab_c = _clean_label(label)
@@ -1665,9 +1736,11 @@ def _line_fields(line, prev_in=None):
     return out, prev
 
 _ORPHAN_RE = re.compile(r'^\W*(?:RS\.?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:/-?|-)?\s*(?:\(\s*[A-Za-z ]{1,15}\s*\))?\W*$', re.I)
+
 _HDR_UTS_RE = re.compile(r'^\W*UTS\b\W*?(\d[\d,]*(?:\.\d+)?)', re.I)
 
 def _walk_report(body, hint=None):
+    """Message ko line-by-line chalao: har line par (line, station, section, fields). Section = prs / uts / pms / None."""
     cur = hint
     section = None
     prev_line = None
@@ -1677,7 +1750,8 @@ def _walk_report(body, hint=None):
         if not L:
             continue
         if re.search(r'\bWAGONS?\b.*\bEX\b', L, re.I):
-            continue
+            continue   # goods wali line revenue ka station/section na badle
+        # "Ticket" akela header, uske neeche "UTS--78" → ye UTS ki ticket ginti hai (section heading nahi)
         if re.match(r'^\W*(TICKETS?|TKTS?|TCKTS?)\W*$', L, re.I):
             hdr = True
             continue
@@ -1691,6 +1765,7 @@ def _walk_report(body, hint=None):
         stns = _find_stations_in_text(L)
         lead = _leading_station(L)
         fields, prev_line = _line_fields(L, None if (lead or sec_m) else prev_line)
+        # Refund do line me ho ("Rfd :- 6100/ ( cash )" ke neeche "2780/- (digi )") → neeche wali bhi refund
         if not fields and prev_line == "REF" and not (lead or sec_m):
             om = _ORPHAN_RE.match(L)
             if om:
@@ -1716,6 +1791,7 @@ def _walk_report(body, hint=None):
         yield L, cur, section, fields
 
 def _section_numbers(body):
+    """Har (section, station) ke andar likhe saare numbers — galat section me gaye fields pakadne ke liye."""
     out = {}
     for L, cur, section, _f in _walk_report(body, None):
         if not cur or section not in ("prs", "uts"):
@@ -1728,6 +1804,7 @@ def _section_numbers(body):
     return out
 
 def _prune_misplaced(d, body):
+    """PRS-only field (VCH, REF, C/TKT...) agar uska number message me UTS section me likha hai (PRS me nahi) to hata do."""
     secs = _section_numbers(body)
     for st, f in (d.get("prs") or {}).items():
         un, pn = secs.get(("uts", st), set()), secs.get(("prs", st), set())
@@ -1740,7 +1817,9 @@ def _prune_misplaced(d, body):
     return d
 
 def _parse_kv_fallback(body, hint=None):
+    """Label-number wali lines ko rule se padho (Gemini ka doosra ray). Section (PRS/UTS/PMS) aur station line-by-line track hota hai."""
     text = str(body or "")
+    # OSOP / goods message me ye parser kuch nahi karta (wahan 'amt' NET nahi hota)
     if re.search(r'\bOSOP\b', text, re.I) and not re.search(r'\b(UTS|PRS)\b', text, re.I):
         return None
     res = {"prs": {}, "uts": {}}
@@ -1750,16 +1829,17 @@ def _parse_kv_fallback(body, hint=None):
         for fld, num in fields:
             if fld in PRS_ONLY_FIELDS:
                 if section == "uts":
-                    continue
+                    continue            # UTS me VCH / REF / C/TKT / C/PASS / POS hote hi nahi → skip
                 kind = "prs"
             elif fld in UTS_ONLY_FIELDS:
                 if section == "prs":
-                    continue
+                    continue            # PRS me PF / MR nahi
                 kind = "uts"
             else:
                 kind = section or "uts"
             d = res[kind].setdefault(cur, {})
             if fld in ("REF", "UPI"):
+                # REF: saare refund (REF + UPI REF + POS REF + alag lines) ka jod; UPI: QR + UPI ka jod
                 d[fld] = d.get(fld, 0) + num
             else:
                 d.setdefault(fld, num)
@@ -1768,6 +1848,7 @@ def _parse_kv_fallback(body, hint=None):
         for st, f in res[kind].items():
             f = dict(f)
             ttl = f.pop("TTL", None)
+            # TTL: rupee total ho to ignore; Pass ke bagal ki ginti ho aur TKT na mile to wahi TKT
             if ttl is not None and "TKT" not in f and "PASS" in f:
                 rupee = f.get("NET", 0) + f.get("UPI", 0)
                 if abs(ttl - rupee) > 0.5 and ttl <= f["PASS"]:
@@ -1779,8 +1860,262 @@ def _parse_kv_fallback(body, hint=None):
     print(f"🔧 Regex KV fallback: {out}")
     return out
 
-# (Goods parsing functions remain the same as original — omitted here for length but keep them identical)
-# ... (keep all _parse_goods_kv, _parse_goods_freeform, _parse_goods_regex, apply_fallback_fixes etc. exactly as in previous full code)
+def _pick_station(raw):
+    toks = re.findall(r"[A-Z0-9]+", str(raw or "").upper())
+    for n in (3, 2, 1):
+        if len(toks) >= n:
+            code = resolve_station(" ".join(toks[:n]), quiet=True)
+            if code:
+                return code
+    return toks[0] if toks else ""
+
+_G_SEP = r'[\s\-:=.]*'
+_G_DATE = re.compile(r'^\W*(?:DT|DATE|PLACEMENT\s*DATE|PLACED\s*DATE)\b' + _G_SEP + r'(\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4})')
+_G_EX = re.compile(r'^\W*EX\b' + _G_SEP + r'(.+?)\s+TO\b' + _G_SEP + r'(.+)$')
+_G_TYPE = re.compile(r'^\W*(?:WAGON\s*TYPE|RAKE\s*TYPE|TYPE)\b' + _G_SEP + r'([A-Z]{2,6})\b')
+_G_WAGONS = re.compile(r'^\W*(?:LOAD|NO\.?\s*OF\s*WAGONS?|WAGONS?|WGNS?)\b' + _G_SEP + r'(\d+)')
+_G_COMM = re.compile(r'^\W*COMM(?:ODITY)?\b' + _G_SEP + r'(.+?)\W*$')
+_G_LINE = re.compile(r'^\W*(?:LINE\s*NO|LINE|L\s*/\s*NO)\b' + _G_SEP + r'(\d+(?:\s*(?:,|&|AND|/)\s*\d+)*)')
+_G_TIME = re.compile(r'^\W*(?:PLACEMENT\s*TIME|PLACED\s*(?:AT|TIME)|P\s*/?\s*TIME|TIME)\b' + _G_SEP + r'(\d{1,2}\s*[:.]\s*\d{2}|\d{3,4})\b')
+_G_WEIGHT = re.compile(r'^\W*(?:WEIGHT|WT)\b' + _G_SEP + r'([\d,]+(?:\.\d+)?)')
+_G_FREIGHT = re.compile(r'^\W*(?:FREIGHT|FRT)\b' + _G_SEP + r'([\d,]+(?:\.\d+)?)')
+_G_PARTY = re.compile(r'^\W*(?:PARTY|CONSIGNEE|FIRM)\b' + _G_SEP + r'(.+?)\s*$')
+
+def _is_goods_data_line(L):
+    for rx in (_G_DATE, _G_EX, _G_TYPE, _G_WAGONS, _G_COMM, _G_LINE, _G_TIME, _G_WEIGHT, _G_FREIGHT, _G_PARTY):
+        if rx.match(L):
+            return True
+    return bool(re.search(r'\bWAGONS?\b.*\bEX\b|\bEX\b.*\bTO\b', L)) and bool(re.search(r'\d', L))
+
+def _remark_from_text(msg):
+    """Fallback: goods message me data ke alawa unloading/delay se judi lines → remark."""
+    out = []
+    for raw in str(msg or "").upper().splitlines():
+        L = raw.strip()
+        if L and _REMARK_KW.search(L) and not _is_goods_data_line(L):
+            out.append(L)
+    return clean_remark("; ".join(out))
+
+def _parse_goods_kv(msg):
+    """Key-value goods message (DT / EX X TO Y / LOAD / COMMODITY / LINE NO / PLACEMENT TIME / WEIGHT / FREIGHT / PARTY)."""
+    entries, cur = [], {}
+    last_date = ""
+    def flush():
+        nonlocal cur
+        if cur.get("from_stn") and cur.get("wagons") is not None:
+            entries.append(cur)
+        cur = {}
+    for raw in str(msg or "").upper().splitlines():
+        L = raw.strip()
+        if not L:
+            continue
+        m = _G_DATE.match(L)
+        if m:
+            if cur.get("placement_date") or (cur.get("from_stn") and cur.get("wagons") is not None):
+                flush()
+            cur["placement_date"] = last_date = m.group(1)
+            continue
+        m = _G_EX.match(L)
+        if m:
+            if cur.get("from_stn"):
+                flush()
+            cur["from_stn"] = _pick_station(m.group(1))
+            cur["to_stn"] = _pick_station(m.group(2))
+            if "placement_date" not in cur and last_date:
+                cur["placement_date"] = last_date
+            continue
+        m = _G_TYPE.match(L)
+        if m:
+            cur["wagon_type"] = m.group(1)
+            continue
+        m = _G_WAGONS.match(L)
+        if m:
+            cur["wagons"] = int(m.group(1))
+            continue
+        m = _G_COMM.match(L)
+        if m:
+            cur["commodity"] = m.group(1).strip()
+            continue
+        m = _G_LINE.match(L)
+        if m:
+            cur["line"] = _norm_line(m.group(1))
+            continue
+        m = _G_TIME.match(L)
+        if m:
+            cur["placement_time"] = m.group(1)
+            continue
+        m = _G_WEIGHT.match(L)
+        if m:
+            cur["weight"] = _to_float(m.group(1))
+            continue
+        m = _G_FREIGHT.match(L)
+        if m:
+            cur["freight"] = _to_float(m.group(1))
+            continue
+        m = _G_PARTY.match(L)
+        if m:
+            cur["party"] = m.group(1).strip()
+            continue
+    flush()
+    out = []
+    for e in entries:
+        party = e.get("party", "")
+        out.append({
+            "from_stn": e.get("from_stn", ""),
+            "to_stn": e.get("to_stn", ""),
+            "wagons": e.get("wagons"),
+            "placement_time": e.get("placement_time", ""),
+            "placement_date": e.get("placement_date", ""),
+            "commodity": _commodity_with_party(e.get("commodity", ""), party),
+            "line": e.get("line", ""),
+            "party": party,
+            "wagon_type": e.get("wagon_type", ""),
+            "weight": e.get("weight"),
+            "freight": e.get("freight"),
+            "remark": _remark_from_text(msg),
+        })
+    return out
+
+def _fill_goods(goods, kv, trusted=True):
+    """Gemini ke goods me jo khali ho wo rule-parser se bharo.
+    trusted=True (key-value list): label se saaf padhe fields me rule-parser ki value jeetti hai.
+    trusted=False (free text): sirf khali jagah bharti hai, Gemini ki bhari value nahi badalti."""
+    if not goods or not kv:
+        return goods
+    pairs = []
+    if len(goods) == len(kv):
+        for g, k in zip(goods, kv):
+            gw, kw = _clean_num(g.get("wagons")), _clean_num(k.get("wagons"))
+            if not trusted and gw is not None and kw is not None and gw != kw:
+                continue
+            pairs.append((g, k))
+    else:
+        used = set()
+        for g in goods:
+            for j, k in enumerate(kv):
+                if j in used:
+                    continue
+                same_w = _clean_num(g.get("wagons")) == _clean_num(k.get("wagons"))
+                same_to = (not g.get("to_stn")) or (not k.get("to_stn")) or g.get("to_stn") == k.get("to_stn")
+                if same_w and same_to:
+                    pairs.append((g, k))
+                    used.add(j)
+                    break
+    for g, k in pairs:
+        for key, trust in (("from_stn", False), ("to_stn", False), ("wagons", True), ("placement_time", True),
+                           ("placement_date", True), ("commodity", False), ("line", True), ("party", False),
+                           ("wagon_type", False), ("weight", True), ("freight", True), ("remark", False)):
+            kvv = k.get(key)
+            if kvv in (None, ""):
+                continue
+            gv = g.get(key)
+            if gv in (None, ""):
+                g[key] = kvv
+            elif trust and trusted and str(gv).strip().upper() != str(kvv).strip().upper():
+                if key in ("wagons", "weight", "freight", "line"):
+                    same = _clean_num(gv) == _clean_num(kvv) if key != "line" else _norm_line(gv) == _norm_line(kvv)
+                    if same:
+                        continue
+                elif key in ("placement_time",):
+                    t1, t2 = parse_time_flexible(gv), parse_time_flexible(kvv)
+                    if t1 == t2:
+                        continue
+                elif key == "placement_date":
+                    d1, d2 = parse_date_flexible(gv), parse_date_flexible(kvv)
+                    if d1 == d2:
+                        continue
+                print(f"⚖️ GOODS {key}: Gemini {gv} vs label-parser {kvv} → {kvv}")
+                g[key] = kvv
+        g["commodity"] = _commodity_with_party(g.get("commodity"), g.get("party"))
+    return goods
+
+# ---- free-text goods: "21 BCNAHS SALT WAGONS EX- SNLR TO NTSK PLACED AT 23/40 HRS ON DATED- 23/11/26 ON LINE NO 10"
+_WAGON_TYPE_RE = re.compile(
+    r'^(?:BCN[A-Z]{0,5}|BOXN[A-Z]{0,5}|BTP[A-Z]{1,5}|BRN[A-Z]{0,4}|BLC[A-Z]{0,3}|BLL[A-Z]{0,3}|BLH[A-Z]{0,3}|'
+    r'BFK[A-Z]{0,3}|BOBR[A-Z]{0,4}|BOBS[A-Z]{0,4}|BOST[A-Z]{0,4}|BCC[A-Z]{0,3}|BCX[A-Z]{0,3}|BTC[A-Z]{0,3}|'
+    r'BVZ[A-Z]{0,3}|BTA[A-Z]{0,3}|BRH[A-Z]{0,3}|BKH[A-Z]{0,3}|BOY[A-Z]{0,3}|CFN)$')
+_FF_STOPWORDS = {"NO", "NOS", "OF", "LOADED", "EMPTY", "RAKE", "FULL", "X", "WGNS", "WAGON", "WAGONS", "LOAD",
+                 "BOX", "THE", "TOTAL", "FOR", "WITH", "AND", "A", "ON", "IN", "NR"}
+_KNOWN_COMMODITIES = re.compile(
+    r'\b(RICE|WHEAT|CEMENT|COAL|NAPHTHA|CONTAINER|FERT\w*|SALT|SUGAR|UREA|STONE|CHIPS|COKE|STEEL|PETROL|DIESEL|'
+    r'LPG|PADDY|MAIZE|OIL|POL|SAND|TIMBER|FLYASH|BALLAST|GYPSUM|LIME\w*|BRICKS?|IRON|ORE|PULSES?|FLOUR|ATTA|'
+    r'MUSTARD|EDIBLE|POTATO|TEA|JUTE|PLYWOOD|BITUMEN|CLINKER|FOODGRAIN\w*)\b')
+_FF_TOKEN = r'(?!\d)[A-Z(][A-Z0-9()/.\-&]*'
+_FF_STN = r'[A-Z][A-Z ]{1,28}?'
+_FF_STOP = (r'(?=\s+(?:PLACED|PLACE|PLCD|AT|ON|IN|LINE|LN|L\s*/|DT|DATE|DATED|WITH|VIDE|FOR|AND|LOADED|HRS|'
+            r'WEIGHT|WT|FREIGHT|PARTY)\b|\s+\d|\s*[,;.]|\s*$)')
+_FF_EX_TO = (r'EX\s*[-:.=]*\s*(?P<f>' + _FF_STN + r')\s+TO\s*[-:.=]*\s*(?P<t>' + _FF_STN + r')' + _FF_STOP)
+_FF_A = re.compile(r'(?<![\w/.\-:])(?P<n>\d{1,3})\s+(?P<mid>(?:' + _FF_TOKEN + r'\s+){0,6}?)WAGONS?\s+' + _FF_EX_TO)
+_FF_B = re.compile(r'\b(?:WAGONS?|WGNS?|LOAD(?:ED)?)\s*[-:=.]?\s*(?P<n>\d{1,3})\s+(?P<mid>(?:' + _FF_TOKEN + r'\s+){0,6}?)' + _FF_EX_TO)
+_FF_LINE = re.compile(r'(?:\bL\s*/\s*NO|\bLINE\s*(?:NO|NUMBER|NUM)?|\bLN|\bL\.\s*NO|\bPL\s*NO)\.?\s*[-:=.]?\s*'
+                      r'(\d+(?:\s*(?:,|&|AND|/)\s*\d+)*)')
+_FF_TIME = re.compile(r'(?:\bAT|\bPLACED(?:\s+AT)?|\bP\s*/?\s*TIME|\bPLACEMENT\s*TIME|\bTIME)\s*[-:=.]?\s*'
+                      r'(\d{1,2}\s*[:/.]\s*\d{2}(?![/.\-]?\d)|\d{3,4}(?=\s*(?:HRS?|HOURS)\b))')
+_FF_DATE_L = re.compile(r'(?:\bDATED?|\bDT|\bON\s+DATE)\s*[-:=.]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})')
+_FF_DATE_ANY = re.compile(r'(?<![\d/.\-])(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?![\d/])')
+_FF_COMM_L = re.compile(r'\bCOMM(?:ODITY)?\s*[-:=.]?\s*([A-Z][A-Z()/ ]*?)(?=\s+(?:EX|AT|ON|PLACED|LINE|DT|DATE)\b|\s+\d|$)')
+_FF_PARTY = re.compile(r'\b(?:PARTY|CONSIGNEE|FIRM)\s*[-:=.]?\s*(.+?)(?=\s+(?:EX|AT|ON|PLACED|LINE|DT|DATE)\b|\s+\d|$)')
+
+def _ff_pick(rx, text):
+    m = rx.search(text)
+    return m.group(1) if m else ""
+
+def _parse_goods_freeform(msg):
+    """Seedhe likhe hue goods vaakya ko insaan ki tarah padho (wagons, type, commodity, from/to, time, date, line)."""
+    up = re.sub(r'\s+', ' ', str(msg or "").upper().replace("\n", " "))
+    ms = list(_FF_A.finditer(up)) or list(_FF_B.finditer(up))
+    if not ms:
+        return []
+    shared_time = _ff_pick(_FF_TIME, up)
+    shared_date = _ff_pick(_FF_DATE_L, up) or _ff_pick(_FF_DATE_ANY, up)
+    out = []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(up)
+        seg = up[m.start():end]
+        wtype, comm_toks = "", []
+        for t in m.group("mid").split():
+            tt = re.sub(r'[^A-Z0-9]', '', t)
+            if not tt or tt in _FF_STOPWORDS:
+                continue
+            if not wtype and _WAGON_TYPE_RE.match(tt):
+                wtype = tt
+                continue
+            comm_toks.append(t)
+        commodity = " ".join(comm_toks).strip(" -:,.")
+        if not commodity:
+            commodity = _ff_pick(_FF_COMM_L, seg).strip()
+        if not commodity:
+            km = _KNOWN_COMMODITIES.search(seg)
+            commodity = km.group(1) if km else ""
+        line = _ff_pick(_FF_LINE, seg) or (_ff_pick(_FF_LINE, up) if len(ms) == 1 else "")
+        party = _ff_pick(_FF_PARTY, seg).strip()
+        out.append({
+            "from_stn": _pick_station(m.group("f")),
+            "to_stn": _pick_station(m.group("t")),
+            "wagons": int(m.group("n")),
+            "placement_time": _ff_pick(_FF_TIME, seg) or shared_time,
+            "placement_date": _ff_pick(_FF_DATE_L, seg) or _ff_pick(_FF_DATE_ANY, seg) or shared_date,
+            "commodity": _commodity_with_party(commodity, party),
+            "line": _norm_line(line) if line else "",
+            "party": party,
+            "wagon_type": wtype,
+        })
+    return out
+
+def _parse_goods_regex(msg):
+    kv = _parse_goods_kv(msg)
+    if kv:
+        kv = _merge_goods(kv)
+        print(f"🔧 Key-value goods parsed → {len(kv)} entries")
+        return kv
+    entries = _parse_goods_freeform(msg)
+    if entries:
+        entries = _merge_goods(entries)
+        rem = _remark_from_text(msg)
+        for en in entries:
+            en["remark"] = rem
+        print(f"🔧 Free-text goods parsed → {len(entries)} entries")
+    return entries
 
 def apply_fallback_fixes(data, msg):
     if data is None:
@@ -1811,16 +2146,462 @@ def apply_fallback_fixes(data, msg):
     if gem_goods:
         data["goods"] = _merge_goods(gem_goods)
     else:
-        data["goods"] = _parse_goods_regex(msg) if '_parse_goods_regex' in globals() else []
+        data["goods"] = _parse_goods_regex(msg)
     return data
 
 # ==============================================
-# SHEET UPDATE (keep all update_google_sheet, update_osop_sheet, update_iwow_sheet exactly as before)
+# SHEET UPDATE
 # ==============================================
-# ... (identical to previous full version)
+def is_cell_empty(value):
+    if value is None:
+        return True
+    s = str(value).strip().replace(",", "").replace(" ", "").replace("₹", "")
+    if s in ("", "-", "0", "0.0", "0.00"):
+        return True
+    if s.lower() in ("nil", "none", "null", "n/a", "na"):
+        return True
+    return False
+
+def _has_any_nonzero(vals):
+    if not vals:
+        return False
+    for v in vals.values():
+        try:
+            if float(v) != 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+def _is_field_allowed(v, fld):
+    if v == 0:
+        return False
+    if fld in NEGATIVE_ALLOWED_FIELDS:
+        return True
+    return v > 0
+
+def _fmt_num(v):
+    n = _clean_num(v)
+    return str(n) if n is not None else str(v)
+
+def _find_group_row(matrix, code, name_cols, r1, r2):
+    """Station ka row sirf us block ke andar dhundho (jaise M31:M47)."""
+    for r in range(r1, min(r2, len(matrix)) + 1):
+        row = matrix[r - 1]
+        for name_col in name_cols:
+            if len(row) >= name_col:
+                val = row[name_col - 1]
+                if str(val).strip() and resolve_station(val, quiet=True) == code:
+                    return r
+    return None
+
+def update_google_sheet(data):
+    lines = []
+    with file_lock(SHEET_LOCK_FILE):
+        sheet = get_sheet()
+        if not sheet:
+            return False, ["❌ Google Sheet connect nahi ho payi (credentials/sheet name check karein)"]
+        t_read = time.time()
+        print("📥 UTS&PRS sheet padh rahe hain...")
+        try:
+            matrix = gs_retry(sheet.get_all_values)
+        except Exception as e:
+            print(f"❌ Sheet read error: {e}")
+            reset_caches()
+            return False, [f"❌ Sheet read error: {e}"]
+        print(f"📥 UTS&PRS sheet padhi ({time.time() - t_read:.1f}s)")
+        smap = get_station_map(sheet, matrix)
+        def get_current(r, c):
+            try:
+                return matrix[r - 1][c - 1]
+            except Exception:
+                return ""
+        updates = []
+        queued = set()
+        written, same, skipped = {}, {}, {}
+        queued_vals = {}
+        def queue(r, c, val):
+            key = (r, c)
+            if key in queued:
+                if abs(queued_vals.get(key, val) - val) > 0.005:
+                    lines.append(f"⚠️ {rowcol_to_a1(r, c)}: ek hi cell ke liye do alag value mili ({queued_vals.get(key)} / {val}) — pehli rakhi")
+                return False
+            queued_vals[key] = val
+            queued.add(key)
+            updates.append({"range": rowcol_to_a1(r, c), "values": [[val]]})
+            return True
+        for kind, cols in (("prs", PRS_COLS), ("uts", UTS_COLS_NU)):
+            for st, vals in data.get(kind, {}).items():
+                group_cols = None
+                name_col = None
+                if st in GROUP_A_SET:
+                    row = _find_group_row(matrix, st, GROUP_A_NAME_COLS, *GROUP_A_ROWS)
+                    group_cols, where = GROUP_A_COLS, GROUP_A_LABEL
+                elif st in GROUP_B_SET and kind == "uts":
+                    row = _find_group_row(matrix, st, GROUP_B_NAME_COLS, *GROUP_B_ROWS)
+                    group_cols, where = GROUP_B_COLS, GROUP_B_LABEL
+                else:
+                    info = smap.get(st)
+                    row = info["row"] if info else None
+                    name_col = info["nameCol"] if info else None
+                    where = "B/C column"
+                if not row:
+                    lines.append(f"❌ {kind.upper()} {st}: sheet me {where} me station nahi mila")
+                    continue
+                if not _has_any_nonzero(vals):
+                    continue
+                for fld, val in (vals or {}).items():
+                    v = _to_float(val)
+                    if v is None or not _is_field_allowed(v, fld):
+                        continue
+                    if group_cols is not None:
+                        col = group_cols.get(fld)
+                        if not col:
+                            skipped.setdefault(st, []).append(fld)
+                            continue
+                    elif kind == "uts" and name_col == "C":
+                        col = C_COL_UTS_MAP.get(fld)
+                    else:
+                        col = cols.get(fld)
+                    if not col:
+                        continue
+                    cur = get_current(row, col)
+                    tag = (kind.upper(), st)
+                    if is_cell_empty(cur):
+                        if queue(row, col, v):
+                            written.setdefault(tag, []).append(fld)
+                            print(f"✅ {kind.upper()} {st} {fld}: wrote {v} → {rowcol_to_a1(row, col)}")
+                    else:
+                        cv = _clean_num(cur)
+                        if cv is not None and abs(cv - v) < 0.005:
+                            same.setdefault(tag, []).append(fld)
+                        else:
+                            lines.append(f"⚠️ {kind.upper()} {st} {fld}: sheet me {cur} pehle se hai, naya {_fmt_num(v)} — overwrite nahi kiya")
+                            print(f"⏭️ {kind.upper()} {st} {fld}: cell already filled ({cur})")
+        op_check_cancel()
+        if updates:
+            try:
+                gs_retry(sheet.batch_update, updates)
+                print(f"✅ Batch update successful ({len(updates)} cells)")
+            except Exception as e:
+                print(f"❌ Batch update failed: {e}")
+                reset_caches()
+                return False, [f"❌ Sheet write fail: {e}"]
+        out = []
+        for st, flds in skipped.items():
+            out.append(f"ℹ️ {st}: {', '.join(dict.fromkeys(flds))} ke liye sheet me column nahi — skip kiya")
+        for (kind, st), flds in written.items():
+            out.append(f"✅ {st} {kind}: {', '.join(flds)}")
+        for (kind, st), flds in same.items():
+            out.append(f"↩️ {st} {kind}: pehle se bhara (same value) — {', '.join(flds)}")
+        return True, out + lines
+
+def osop_units(amount):
+    a = _clean_num(amount)
+    if a is None or a <= 0:
+        return None
+    return max(1, round(a / 100))
+
+def update_osop_sheet(entries):
+    lines = []
+    if not entries:
+        return True, lines
+    with file_lock(OSOP_LOCK_FILE):
+        sh = get_spreadsheet()
+        if not sh:
+            return False, ["❌ OSOP: Google Sheet connect nahi ho payi"]
+        try:
+            ws = get_ws(sh, "OSOP")
+        except gspread.WorksheetNotFound:
+            print("❌ 'OSOP' worksheet nahi mili")
+            return False, ["❌ 'OSOP' tab sheet me nahi mili"]
+        except Exception as ex:
+            reset_caches()
+            return False, [f"❌ OSOP tab error: {ex}"]
+        try:
+            matrix = [list(r) for r in gs_retry(ws.get_all_values)]
+        except Exception as ex:
+            print(f"❌ OSOP read error: {ex}")
+            reset_caches()
+            return False, [f"❌ OSOP read error: {ex}"]
+        if len(matrix) < 6:
+            return False, ["❌ OSOP tab me header/station rows nahi mili"]
+        def get_current(r, c):
+            try:
+                return matrix[r - 1][c - 1]
+            except Exception:
+                return ""
+        def set_local(r, c, v):
+            while len(matrix) < r:
+                matrix.append([])
+            row = matrix[r - 1]
+            while len(row) < c:
+                row.append("")
+            row[c - 1] = v
+        row5 = matrix[4]
+        date_cols = {}
+        c = 3
+        max_cols = max(len(row5), 40)
+        while c <= max_cols:
+            raw = row5[c - 1] if c - 1 < len(row5) else ""
+            if not str(raw).strip() and c < len(row5):
+                raw = row5[c]
+            d = parse_date_flexible(raw)
+            if d:
+                date_cols[d] = (c, c + 1)
+            c += 2
+        if not date_cols:
+            return False, ["❌ OSOP: row 5 me date columns nahi mile"]
+        station_rows = {}
+        for r in range(6, len(matrix) + 1):
+            cell = matrix[r - 1][1] if len(matrix[r - 1]) > 1 else ""
+            if not str(cell).strip():
+                continue
+            code = resolve_station(cell, quiet=True)
+            if code:
+                station_rows.setdefault(code, []).append(r)
+        updates = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            code = e.get("station")
+            d = parse_date_flexible(e.get("date")) or ist_now().date()
+            label = f"OSOP {code} {d.strftime('%d/%m')}"
+            if code not in station_rows:
+                lines.append(f"❌ {label}: sheet me station nahi mila")
+                continue
+            if d not in date_cols:
+                lines.append(f"❌ {label}: row 5 me ye date nahi hai")
+                continue
+            rows = station_rows[code]
+            camt, cunit = date_cols[d]
+            amt = _clean_num(e.get("amount"))
+            dup = False
+            if amt is not None:
+                for r in rows:
+                    cur = _clean_num(get_current(r, camt))
+                    if cur is not None and abs(cur - amt) < 0.005:
+                        dup = True
+                        break
+            if dup:
+                lines.append(f"↩️ {label}: {amt} pehle se likha hai")
+                continue
+            chosen_row = None
+            for r in rows:
+                if is_cell_empty(get_current(r, camt)) and is_cell_empty(get_current(r, cunit)):
+                    chosen_row = r
+                    break
+            if chosen_row is None:
+                for r in rows:
+                    if is_cell_empty(get_current(r, camt)):
+                        chosen_row = r
+                        break
+            if chosen_row is None:
+                lines.append(f"⚠️ {label}: cells pehle se bhare hain — overwrite nahi kiya")
+                continue
+            row = chosen_row
+            unit = _clean_num(e.get("unit"))
+            if unit is None:
+                unit = osop_units(amt)
+            wrote = []
+            if amt is not None and amt != 0 and is_cell_empty(get_current(row, camt)):
+                updates.append({"range": rowcol_to_a1(row, camt), "values": [[amt]]})
+                set_local(row, camt, amt)
+                wrote.append(f"₹{amt}")
+            if unit is not None and is_cell_empty(get_current(row, cunit)):
+                updates.append({"range": rowcol_to_a1(row, cunit), "values": [[unit]]})
+                set_local(row, cunit, unit)
+                wrote.append(f"unit {unit}")
+            if wrote:
+                lines.append(f"✅ {label}: {', '.join(wrote)}")
+                print(f"✅ OSOP {code} {d}: row {row} {wrote}")
+        op_check_cancel()
+        if updates:
+            try:
+                gs_retry(ws.batch_update, updates)
+            except Exception as ex:
+                print(f"❌ OSOP write failed: {ex}")
+                reset_caches()
+                return False, lines + [f"❌ OSOP write fail: {ex}"]
+    return True, lines
+
+def _norm_str(v):
+    return str(v or "").strip().upper()
+
+def _iwow_key(to, commodity, wagons, ptime, pdate):
+    w = _clean_num(wagons)
+    return (_norm_str(to), _norm_str(abbreviate_commodity(commodity)),
+            int(w) if w is not None else "",
+            ptime.strftime("%H:%M") if ptime else "",
+            pdate.isoformat() if pdate else "")
+
+def _key_str(key):
+    return "|".join(str(x) for x in key)
+
+def update_iwow_sheet(entries):
+    lines = []
+    if not entries:
+        return True, lines
+    with file_lock(IWOW_LOCK_FILE):
+        sh = get_spreadsheet()
+        if not sh:
+            return False, ["❌ IWOW: Google Sheet connect nahi ho payi"]
+        try:
+            ws = get_ws(sh, "IWOW")
+        except gspread.WorksheetNotFound:
+            print("❌ 'IWOW' worksheet nahi mili")
+            return False, ["❌ 'IWOW' tab sheet me nahi mili"]
+        except Exception as ex:
+            reset_caches()
+            return False, [f"❌ IWOW tab error: {ex}"]
+        try:
+            try:
+                matrix = gs_retry(ws.get_all_values, value_render_option="UNFORMATTED_VALUE")
+            except TypeError:
+                matrix = gs_retry(ws.get_all_values)
+        except Exception as e:
+            print(f"❌ IWOW read error: {e}")
+            reset_caches()
+            return False, [f"❌ IWOW read error: {e}"]
+        def cell(r, c):
+            try:
+                return matrix[r - 1][c - 1]
+            except Exception:
+                return ""
+        def row_is_free(r):
+            return all(is_cell_empty(cell(r, c)) for c in IWOW_CORE_COLS)
+        current_row = 4
+        while current_row <= len(matrix) and not row_is_free(current_row):
+            current_row += 1
+        now = ist_now()
+        today = now.date()
+        yesterday = today - timedelta(days=1)
+        tomorrow = today + timedelta(days=1)
+        grace_cutoff = dt_time(IWOW_GRACE_HOUR, 0)
+        print(f"🕐 IWOW now (IST): {now.strftime('%Y-%m-%d %H:%M')} | grace_cutoff={grace_cutoff} | first free row={current_row}")
+        existing = {}
+        for r in range(4, len(matrix) + 1):
+            if is_cell_empty(cell(r, 2)):
+                continue
+            existing.setdefault(_iwow_key(cell(r, 2), cell(r, 5), cell(r, 6),
+                                          parse_time_flexible(cell(r, 11)), parse_date_flexible(cell(r, 12))), r)
+        new_rows = set()
+        updates = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            from_stn = _norm_str(e.get("from_stn"))
+            to_stn = _norm_str(e.get("to_stn"))
+            wagons = _clean_num(e.get("wagons"))
+            ptime = parse_time_flexible(e.get("placement_time"))
+            pdate = parse_date_flexible(e.get("placement_date"))
+            commodity = _commodity_with_party(e.get("commodity"), e.get("party"))
+            line = _norm_line(e.get("line"))
+            party = _norm_str(e.get("party"))
+            wtype = _norm_str(e.get("wagon_type"))
+            remark = clean_remark(e.get("remark"))
+            label = f"IWOW {from_stn or '?'}→{to_stn or '?'} {wagons if wagons is not None else '?'}W {commodity}".strip()
+            if not to_stn:
+                lines.append(f"⏭️ {label}: station (to_stn) samajh nahi aaya")
+                continue
+            if not pdate:
+                if ptime and datetime.combine(today, ptime) > now + timedelta(minutes=5):
+                    pdate = yesterday
+                else:
+                    pdate = today
+            print(f"🔎 {from_stn}→{to_stn} | date={pdate} time={ptime} wagons={wagons} line={line} commodity={commodity}")
+            accept = False
+            reason = ""
+            if pdate == today:
+                if ptime and datetime.combine(pdate, ptime) > now + timedelta(minutes=5):
+                    reason = f"placement time {ptime.strftime('%H:%M')} abhi (IST {now.strftime('%H:%M')}) se aage ka hai"
+                else:
+                    accept = True
+            elif pdate == yesterday:
+                if ptime and ptime >= dt_time(22, 0) and now.time() < grace_cutoff:
+                    accept = True
+                elif not ptime:
+                    reason = "kal ki date bina time ke"
+                elif ptime < dt_time(22, 0):
+                    reason = f"kal ki date, time {ptime.strftime('%H:%M')} (22:00 se pehle)"
+                else:
+                    reason = f"kal raat ka data, par grace time ({IWOW_GRACE_HOUR}:00 IST) nikal gaya"
+            elif pdate == tomorrow:
+                if ptime and datetime.combine(pdate, ptime) <= now + timedelta(minutes=30):
+                    accept = True
+                else:
+                    reason = "agli date ka pre-report"
+            else:
+                reason = f"date range se bahar ({pdate.strftime('%d/%m/%Y')})"
+            if not accept:
+                print(f"⏭️ Rejected ({reason})")
+                lines.append(f"⏭️ {label}: {reason}")
+                continue
+            if _is_container(commodity, wtype):
+                commodity = "CONTAINER"
+                if not wtype:
+                    wtype = "CONTAINER"
+            key = _iwow_key(to_stn, commodity, wagons, ptime, pdate)
+            ks = _key_str(key)
+            if key in existing:
+                erow = existing[key]
+                if remark and erow and erow not in new_rows and is_cell_empty(cell(erow, IWOW_REMARK_COL)):
+                    updates.append({"range": rowcol_to_a1(erow, IWOW_REMARK_COL), "values": [[remark]]})
+                    print(f"⏭️ Duplicate ({ks}) — sirf remark (col X) row {erow} me likha")
+                    lines.append(f"↩️ {label}: sheet me pehle se hai — remark column X me likha: {remark}")
+                else:
+                    print(f"⏭️ Duplicate — sheet me pehle se hai ({ks})")
+                    lines.append(f"↩️ {label}: sheet me pehle se hai (duplicate nahi likha)")
+                continue
+            existing[key] = None
+            ftime = iwow_free_time(wagons, commodity, wtype)
+            if not wtype:
+                if "NAPHTHA" in commodity:
+                    wtype = "BTPN"
+                elif "COAL" in commodity:
+                    wtype = "BOXN"
+                else:
+                    wtype = "BCN"
+            arrival_time_str = ""
+            arrival_date_str = pdate.strftime(IWOW_DATE_FMT)
+            ptime_str = ptime.strftime("%H:%M") if ptime else ""
+            pdate_str = pdate.strftime(IWOW_DATE_FMT)
+            if ptime:
+                delta = random.choice([25, 30, 35, 40])
+                arrival_dt = datetime.combine(pdate, ptime) - timedelta(minutes=delta)
+                arrival_time_str = arrival_dt.strftime("%H:%M")
+                arrival_date_str = arrival_dt.strftime(IWOW_DATE_FMT)
+            while current_row <= len(matrix) and not row_is_free(current_row):
+                current_row += 1
+            def q(col, val):
+                if val is not None and str(val).strip() != "":
+                    updates.append({"range": rowcol_to_a1(current_row, col), "values": [[val]]})
+            q(2, to_stn); q(3, line); q(4, wtype); q(5, commodity)
+            q(6, wagons); q(IWOW_ZERO_COL, 0); q(8, wagons)
+            q(9, arrival_time_str); q(10, arrival_date_str)
+            q(11, ptime_str); q(12, pdate_str)
+            q(18, ftime); q(21, from_stn); q(23, party); q(IWOW_REMARK_COL, remark)
+            existing[key] = current_row
+            new_rows.add(current_row)
+            lines.append(f"✅ {label} line {line or '-'} → row {current_row} (free {ftime})" + (f" | remark: {remark}" if remark else ""))
+            print(f"✅ IWOW row {current_row}: {from_stn}→{to_stn} | wagons={wagons} | line={line} | {commodity} | free={ftime}")
+            current_row += 1
+        op_check_cancel()
+        if updates:
+            try:
+                need = current_row + 2
+                if need > ws.row_count:
+                    gs_retry(ws.add_rows, need - ws.row_count + 20)
+                gs_retry(ws.batch_update, updates)
+                print(f"✅ IWOW batch update successful ({len(updates)} cells)")
+            except Exception as e:
+                print(f"❌ IWOW batch update failed: {e}")
+                reset_caches()
+                return False, [l for l in lines if not l.startswith("✅")] + [f"❌ IWOW write fail: {e}"]
+    return True, lines
 
 # ==============================================
-# MESSAGE PIPELINE — WITH STRONG RECONCILE
+# MESSAGE PIPELINE
 # ==============================================
 def _empty_data():
     return {"prs": {}, "uts": {}, "osop": [], "goods": []}
@@ -1878,6 +2659,7 @@ def coverage(d, body):
     return hit / len(toks)
 
 def _prepare_gemini(data, body, hint):
+    """Normalize Gemini's interpretation without letting the regex parser overrule it."""
     d = data if isinstance(data, dict) else _empty_data()
     d = {
         "prs": d.get("prs") if isinstance(d.get("prs"), dict) else {},
@@ -1887,6 +2669,8 @@ def _prepare_gemini(data, body, hint):
         "unmapped": d.get("unmapped") if isinstance(d.get("unmapped"), list) else [],
     }
     d = apply_post_processing(d, body, hint, autoclassify=False)
+    # Sheet-layout ki majboori: GROUP B stations (SRPN, GOM, BDLN...) ke sheet me sirf UTS columns hain.
+    # Agar message me PRS shabd hi nahi hai aur Gemini ne inka data 'prs' me rakha, to wo UTS hi hai.
     if not re.search(r'\bPRS\b', str(body or ""), re.I):
         for st in list(d["prs"].keys()):
             if st in GROUP_B_SET:
@@ -1896,9 +2680,12 @@ def _prepare_gemini(data, body, hint):
                 for k in [k for k in merged if k in PRS_ONLY_FIELDS]:
                     del merged[k]
                 d["uts"][st] = merged
-                print(f"ℹ️ {st}: sheet me sirf UTS columns hain → UTS me rakha")
+                print(f"ℹ️ {st}: sheet me sirf UTS columns hain aur message me PRS likha nahi → UTS me rakha")
+    # Merge only clearly identical goods placements; never fill missing Gemini fields
+    # from a regex interpretation.
     d["goods"] = _merge_goods(d.get("goods") or [])
     return d
+
 
 def _prepare(data, body, hint):
     d = apply_post_processing(data or _empty_data(), body, hint)
@@ -1914,6 +2701,7 @@ def _field_count(d):
     return n
 
 def missing_stations(d, body):
+    """Message me jo station line ke shuru me likhe hain par data me nahi aaye."""
     have = set((d.get("prs") or {}).keys()) | set((d.get("uts") or {}).keys())
     for g in d.get("goods") or []:
         have.add(str(g.get("from_stn") or "").upper())
@@ -1926,8 +2714,21 @@ def _score(d, body):
     cov = coverage(d, body) if _has_content(d) else 0.0
     return (-len(missing_stations(d, body)), cov, _field_count(d)), cov
 
+def _refund_numbers(body):
+    """Message ki refund-wali lines ke numbers (aur unka total) — Gemini ne galti se UPI/NET me jod diye ho to pakadne ke liye."""
+    nums = []
+    for line in str(body or "").splitlines():
+        fields, _ = _line_fields(line.strip(), None)
+        nums.extend(n for f, n in fields if f == "REF")
+    if nums:
+        nums.append(sum(nums))
+    return nums
+
 def reconcile(base, rx, body=None):
-    """Gemini + strong rule-parser ko milao. Jo Gemini miss kare use parser se bharo."""
+    """Gemini (base) aur rule-parser (rx) ko milao.
+    - jo field ek me hai doosre me nahi → add
+    - REF / UPI me jo bada (jod wala) hai wahi
+    - baaki me value alag ho to rule-parser ki (label se seedha padhi hui) value"""
     for kind in ("prs", "uts"):
         for st, rfields in (rx.get(kind) or {}).items():
             if not rfields:
@@ -1937,29 +2738,164 @@ def reconcile(base, rx, body=None):
                 bv = bf.get(k)
                 if bv is None:
                     bf[k] = rv
-                    print(f"➕ {kind.upper()} {st} {k}: parser se add kiya → {rv}")
                 elif abs(bv - rv) < 0.005:
                     continue
                 elif k == "REF":
-                    bf[k] = max(bv, rv)
-                else:
-                    # Prefer the one that looks more complete
-                    if k in ("NET", "UPI", "PF", "TKT", "PASS") and (bv == 0 or bv is None):
+                    # Gemini ne UTS section ka refund PRS me jod diya ho to rule-parser ki value; warna jod wali badi value
+                    uts_nums = _section_numbers(body).get(("uts", st), set()) if (kind == "prs" and body) else set()
+                    if bv > rv and any(abs((bv - rv) - x) < 0.005 for x in uts_nums):
+                        print(f"⚖️ PRS {st} REF: Gemini {bv} me UTS ka refund juda tha → {rv}")
                         bf[k] = rv
-                        print(f"⚖️ {kind.upper()} {st} {k}: Gemini {bv} → parser {rv}")
+                    else:
+                        bf[k] = max(bv, rv)
+                elif k == "UPI" and bv > rv and not any(abs((bv - rv) - n) < 0.005 for n in _refund_numbers(body)):
+                    # Gemini ko koi extra payment line mili jo rule-parser ne nahi padhi (refund ka jod nahi) → badi value
+                    pass
+                else:
+                    print(f"⚖️ {kind.upper()} {st} {k}: Gemini {bv} vs label-parser {rv} → {rv}")
+                    bf[k] = rv
     if not base.get("goods") and rx.get("goods"):
         base["goods"] = rx["goods"]
     if not base.get("osop") and rx.get("osop"):
         base["osop"] = rx["osop"]
     return base
 
+def _fmtn(v):
+    n = _clean_num(v)
+    return str(n) if n is not None else str(v)
+
+def _quality_issues(d, body=""):
+    """Final data me jo cheez ghalat/adhoori lagti hai uski list (reply me dikhti hai, aur Gemini se review karwane ka karan banti hai)."""
+    issues = []
+    # Jo key/value Gemini ne di par sheet ke kisi field se match nahi hui (ya 'a/b' jodi thi) — chupchap girne nahi dete
+    for x in (d.get("_rejected") or []):
+        issues.append(f"{x} — ye key/value kisi valid field me place nahi hui (valid keys use karo; 'a/b' jodi ko do fields me todo)")
+    for kind in ("prs", "uts"):
+        for st, f in (d.get(kind) or {}).items():
+            if not isinstance(f, dict) or not f:
+                continue
+            if "PASS" in f and "TKT" not in f:
+                issues.append(f"{st} {kind.upper()}: PASS {_fmtn(f['PASS'])} mila par TKT (tickets) nahi mila")
+            elif "TKT" in f and "PASS" not in f:
+                issues.append(f"{st} {kind.upper()}: TKT {_fmtn(f['TKT'])} mila par PASS (passengers) nahi mila")
+            elif "TKT" in f and "PASS" in f and f["PASS"] < f["TKT"]:
+                issues.append(f"{st} {kind.upper()}: PASS ({_fmtn(f['PASS'])}) TKT ({_fmtn(f['TKT'])}) se kam hai — check karein")
+            if ("C/TKT" in f) != ("C/PASS" in f):
+                issues.append(f"{st} {kind.upper()}: C/TKT aur C/PASS dono hone chahiye, sirf ek mila")
+            if kind == "uts" and st not in SMALL_STATIONS:
+                if f.get("MR") and "MR AMT" not in f:
+                    issues.append(f"{st} UTS: MR count mila par MR AMT (rupees) nahi mila")
+                if f.get("MR AMT") and "MR" not in f:
+                    issues.append(f"{st} UTS: MR AMT mila par MR count nahi mila")
+    for g in d.get("goods") or []:
+        lab = f"IWOW {g.get('from_stn') or '?'}→{g.get('to_stn') or '?'} {g.get('wagons') if g.get('wagons') is not None else '?'}W"
+        for key, nm in (("commodity", "commodity"), ("line", "line no"), ("placement_time", "placement time"), ("wagons", "wagons")):
+            if g.get(key) in (None, ""):
+                issues.append(f"{lab}: {nm} nahi mila")
+    return issues
+
+_IGNORE_LABEL_RE = re.compile(r'\b(DATE|DT|STN|STATION|UTS|PRS|PMS|JENNY|JTBS|MISC|INWARD|OUTWARD|SCANNED|BOOKING|'
+                              r'PF|PLAT\w*|FROM|SS|SM|NO|SR|TIME|HRS?|LINE|LOAD|WEIGHT|FREIGHT)\b')
+
+def _unplaced_lines(body, hint, d):
+    """Station ke andar aisi 'label number' lines jo kisi field me nahi gayi (aur number data me bhi nahi aaya)."""
+    have = _data_numbers(d)
+    out = []
+    try:
+        for L, cur, section, fields in _walk_report(body, hint):
+            if fields or not cur or section == "pms" or _is_goods_data_line(L):
+                continue
+            txt = _TIME_RE.sub(" ", _DATE_RE.sub(" ", L))
+            for m in _KV_PAIR_RE.finditer(txt):
+                label = _clean_label(m.group(1))
+                num = _to_float(m.group(2))
+                if num is None or len(label.replace(" ", "")) < 2 or _IGNORE_LABEL_RE.search(label):
+                    continue
+                if any(abs(num - h) < 0.005 for h in have):
+                    continue
+                out.append({"station": cur, "kind": section if section in ("prs", "uts") else "uts",
+                            "label": label, "num": num, "line": L.strip()})
+                break
+    except Exception as e:
+        print(f"⚠️ unplaced-lines check error: {e}")
+    return out
+
+def _unknown_label_notes(body, hint, d):
+    return [f"{x['station']}: line '{x['line'][:40]}' samajh nahi aayi — sheet me nahi likhi"
+            for x in _unplaced_lines(body, hint, d)]
+
+def _infer_missing(d, body, hint):
+    """Elimination: kisi station me TKT/PASS me se sirf ek missing ho aur ek hi anjaan label wali line bachi ho,
+    to wo number wahi field hai (PASS >= TKT ka common-sense check ke saath)."""
+    try:
+        un = _unplaced_lines(body, hint, d)
+        for kind in ("prs", "uts"):
+            for st, f in (d.get(kind) or {}).items():
+                if not isinstance(f, dict) or not f:
+                    continue
+                cand = [x for x in un if x["station"] == st and x["kind"] == kind]
+                if len(cand) != 1:
+                    continue
+                n = cand[0]["num"]
+                if "TKT" in f and "PASS" not in f and n >= f["TKT"]:
+                    f["PASS"] = _clean_num(n)
+                    print(f"🧩 {st} {kind.upper()}: '{cand[0]['line']}' → PASS (elimination)")
+                elif "PASS" in f and "TKT" not in f and n <= f["PASS"]:
+                    f["TKT"] = _clean_num(n)
+                    print(f"🧩 {st} {kind.upper()}: '{cand[0]['line']}' → TKT (elimination)")
+    except Exception as e:
+        print(f"⚠️ elimination error: {e}")
+    return d
+
+def _unmapped_notes(items, d):
+    """Gemini ne khud bataya ki ye number place nahi kar paya (jo data me aa chuka ya rupee-total hai wo chhod do)."""
+    if not items:
+        return []
+    have = _data_numbers(d)
+    sums = set()
+    for kind in ("prs", "uts"):
+        for f in (d.get(kind) or {}).values():
+            sums.add(round(float(f.get("NET", 0)) + float(f.get("UPI", 0)), 2))
+    out = []
+    for it in items if isinstance(items, list) else [items]:
+        s = str(it)
+        nums = [_to_float(x) for x in re.findall(r'\d[\d,]*(?:\.\d+)?', _DATE_RE.sub(" ", s))]
+        nums = [n for n in nums if n is not None]
+        if nums and all(any(abs(n - h) < 0.005 for h in have) or round(n, 2) in sums for n in nums):
+            continue
+        out.append(f"Gemini ne ye place nahi kiya: {s[:80]}")
+    return out
+
+_VALID_KEYS_NOTE = ("\nUse ONLY these exact keys. PRS: TKT, PASS, C/TKT, C/PASS, REF, NET, VCH, POS, UPI. "
+                    "UTS: PF, TKT, PASS, NET, MR, MR AMT, UPI. Never copy the sender's own label as a key - translate its "
+                    "meaning into one of these keys. A pair written like 29/46 is two separate values: split it into the two proper fields.")
+
+def _review_note(best, issues, miss, cov, unplaced=None, um=None):
+    probs = list(issues)
+    for x in (unplaced or []):
+        probs.append(f"this line of the message was NOT used by anyone: \"{x['line'][:60]}\" (station {x['station']}) - decide what it means")
+    for x in (um or []):
+        probs.append(x)
+    if miss:
+        probs.append("station(s) with no data: " + ", ".join(miss))
+    if cov < COVERAGE_MIN:
+        probs.append(f"only {cov:.0%} of the big numbers in the message were used")
+    prev = json.dumps({k: best.get(k) for k in ("prs", "uts", "osop", "goods")}, default=str)
+    return ("\n\n[REVIEW - this block is NOT part of the message] An earlier reading of this message was:\n" + prev +
+            "\nProblems found by the checker:\n- " + "\n- ".join(probs) + _VALID_KEYS_NOTE +
+            "\nRe-read the WHOLE message line by line. Understand every label by MEANING (typos, abbreviations, Hinglish and odd "
+            "spellings are normal - e.g. Tick = tickets, Digi / D/cash = digital UPI collection, NAT CASH = net cash). Fix every problem and return the "
+            "COMPLETE corrected JSON (all stations, all goods). Anything you truly cannot place goes into \"unmapped\".")
+
 def extract_block(body, sender="", ts="", use_gemini=True):
     source_body = str(body or "")
-    print(f"\n📩 Block | sender='{sender}' | ts='{ts}'\n{source_body[:400]}")
+    print(f"\n📩 Block | sender='{sender}' | ts='{ts}'\\n{source_body[:400]}")
+    # Preserve the exact incoming message for Gemini; normalize a separate copy
+    # only for station hints, quality checks and deterministic recovery.
     body = normalize_message(source_body)
     hint = guess_station_hint(body, sender)
     notes = []
-    raw1 = None
+    raw1 = raw2 = None
     err1 = ""
 
     def gemini_candidate(raw):
@@ -1971,6 +2907,8 @@ def extract_block(body, sender="", ts="", use_gemini=True):
             print(f"⚠️ Gemini output normalization issue: {type(e).__name__}: {e}")
             return None
 
+    # Gemini gets the first and primary decision. No regex result is merged into or
+    # allowed to overwrite a valid Gemini interpretation.
     if use_gemini:
         try:
             raw1, err1 = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_DEEP)
@@ -1979,40 +2917,83 @@ def extract_block(body, sender="", ts="", use_gemini=True):
         except Exception as e:
             err1 = f"{type(e).__name__}: {e}"
             notes.append(f"Gemini error: {err1}")
+            print(f"⚠️ Gemini call failed: {err1}")
 
     best = gemini_candidate(raw1)
     source = "gemini" if best is not None else ""
 
-    # Always run strong rule parser
-    try:
-        rx = _parse_kv_fallback(body, hint)
-        if rx:
-            rx = _prepare(rx, body, hint)
-    except Exception as e:
-        rx = None
-        notes.append(f"Parser error: {e}")
+    looks = _looks_like_data(body)
+    if use_gemini and best is not None and looks:
+        issues = _quality_issues(best, body)
+        miss = missing_stations(best, body)
+        unplaced = _unplaced_lines(body, hint, best) if _has_content(best) else []
+        unmapped = _unmapped_notes(raw1.get("unmapped"), best) if isinstance(raw1, dict) else []
+        cov = coverage(best, body) if _has_content(best) else 0.0
 
-    if best is not None and rx is not None:
-        best = reconcile(best, rx, body)
-        source = "gemini+parser"
-    elif best is None and rx is not None:
-        best = rx
-        source = "parser"
-        notes.append("Gemini fail → parser use hua")
+        # Give Gemini a second independent read when the first result appears incomplete.
+        # A valid review is preferred because it has the full source plus explicit gaps;
+        # the rule parser does not participate in choosing the answer.
+        if issues or miss or unplaced or unmapped or cov < COVERAGE_MIN:
+            review = _review_note(best, issues, miss, cov, unplaced, unmapped)
+            try:
+                raw2, err2 = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_DEEP, review=review)
+                candidate2 = gemini_candidate(raw2)
+                if candidate2 is not None:
+                    score1, cov1 = _score(best, body)
+                    score2, cov2 = _score(candidate2, body)
+                    issues1 = len(_quality_issues(best, body))
+                    issues2 = len(_quality_issues(candidate2, body))
+                    # Prefer fewer missing stations, better source-number coverage,
+                    # more mapped fields, then fewer validation issues. Keep the
+                    # original interpretation on a tie to avoid review-induced drift.
+                    rank1 = (score1[0], score1[1], score1[2], -issues1)
+                    rank2 = (score2[0], score2[1], score2[2], -issues2)
+                    if rank2 > rank1:
+                        best = candidate2
+                        source = "gemini-review"
+                        print(f"🧠 Gemini review selected: score {rank1} → {rank2}")
+                    else:
+                        print(f"🧠 Original Gemini reading retained: review score {rank2} did not beat {rank1}")
+                elif err2:
+                    notes.append(f"Gemini review: {err2}")
+            except Exception as e:
+                notes.append(f"Gemini review error: {type(e).__name__}: {e}")
+
+    # Deterministic parser is a last-resort recovery path only. It is never mixed
+    # into Gemini's answer, never used to silently change Gemini's field choices.
+    if best is None:
+        if use_gemini:
+            notes.append("Gemini ka valid result nahi mila; recovery parser se koshish ki gayi")
+        try:
+            fallback = _parse_kv_fallback(body, hint)
+            if fallback:
+                best = _prepare(fallback, body, hint)
+                source = "recovery-parser"
+        except Exception as e:
+            notes.append(f"Recovery parser error: {type(e).__name__}: {e}")
 
     if best is None:
         best = _empty_data()
+        # Goods/OSOP fallback is allowed only when Gemini did not return usable JSON.
         try:
             best = _prepare(None, body, hint)
-            source = "recovery"
+            source = "recovery-parser"
         except Exception as e:
-            notes.append(f"Recovery error: {e}")
+            notes.append(f"Recovery preparation error: {type(e).__name__}: {e}")
 
-    issues = _quality_issues(best, body) if '_quality_issues' in globals() else []
+    issues = _quality_issues(best, body)
     miss = missing_stations(best, body)
-    if miss and _looks_like_data(body):
-        notes.append(f"{', '.join(miss)}: message me station mila par output me nahi aaya")
+    if miss and looks:
+        notes.append(f"{', '.join(miss)}: message me station/entry mila par output me nahi aaya — source check karein")
     notes.extend(f"⚠️ {x}" for x in issues)
+
+    if _has_content(best):
+        for raw in (raw2, raw1):
+            if isinstance(raw, dict) and raw.get("unmapped"):
+                notes.extend(f"⚠️ {x}" for x in _unmapped_notes(raw.get("unmapped"), best))
+                break
+        if source != "gemini" and source != "gemini-review":
+            notes.extend(f"⚠️ {x}" for x in _unknown_label_notes(body, hint, best))
 
     best_cov = coverage(best, body) if _has_content(best) else 0.0
     print(f"🧠 Extraction engine: {source or 'none'}")
@@ -2020,11 +3001,504 @@ def extract_block(body, sender="", ts="", use_gemini=True):
           json.dumps(best, ensure_ascii=False, default=str))
     return best, list(dict.fromkeys(notes))
 
-# (Rest of the file — process_incoming, webhook, sheet updates, etc. — keep identical to the previous full version you already have)
+@contextlib.contextmanager
+def _process_lock(timeout=120, label=""):
+    """Sheet likhne ki baari. Holder atak jaye to lease khatam hote hi lock chhoot jaata hai; kaun pakde hai ye log me aata hai."""
+    holder = PROCESS_LOCK.info()
+    if holder:
+        print(f"⏳ Sheet lock abhi '{holder['label']}' ke paas hai ({holder['held_for']:.0f}s se) — baari ka intezaar")
+    token = PROCESS_LOCK.acquire(LEASE_SECS, timeout, label or threading.current_thread().name)
+    if token is None:
+        print("⚠️ Lock nahi mila (intezaar khatam) — bina lock ke aage badh rahe hain")
+    try:
+        yield token
+    finally:
+        if token is not None:
+            PROCESS_LOCK.release(token)
 
-# For brevity in this response the remaining functions (update_google_sheet, update_osop_sheet, 
-# update_iwow_sheet, handle_message, webhook routes, startup etc.) remain exactly the same 
-# as the previous complete app.py. Just replace the extract_block + field patterns + reconcile 
-# + FIELD_ALIASES + PROMPT_TEMPLATE parts with the strengthened versions above.
+def _extract_text(text):
+    """Phase 1 (Gemini + parsers, sheet ko haath nahi lagata). {"early": msg} ya {"agg":..., "notes":[...]}"""
+    blocks = [b for b in split_chat_messages(text) if re.search(r'\d', b["body"])]
+    print(f"📦 {len(blocks)} message block(s) mile")
+    if not blocks:
+        return {"early": "⚠️ Message me koi data (number) nahi mila."}
+    def work(b):
+        try:
+            try:
+                return run_with_deadline("extract", extract_block, (b["body"], b["sender"], b["ts"]), EXTRACT_TIMEOUT)
+            except TimeoutError:
+                print("⏱️ Parsing time se zyada laga — Gemini chhod kar rule-parser se kar rahe hain")
+                data, notes = extract_block(b["body"], b["sender"], b["ts"], False)
+                return data, list(notes) + ["Gemini bahut der laga raha tha — rule-parser use hua"]
+        except Exception as e:
+            print(f"❌ Block error: {e}")
+            return _empty_data(), [f"Block error: {e}"]
+    if len(blocks) == 1:
+        results = [work(blocks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(GEMINI_PARALLEL, len(blocks))) as ex:
+            results = list(ex.map(work, blocks))
+    agg = _empty_data()
+    notes = []
+    for data, n in results:
+        merge_data(agg, data)
+        notes.extend(n)
+    if not _has_content(agg):
+        msg = "⚠️ Data samajh nahi aaya. Message check karke dobara bhejiye."
+        if notes:
+            msg += "\n" + "\n".join(f"ℹ️ {n}" for n in dict.fromkeys(notes))
+        return {"early": msg}
+    return {"agg": agg, "notes": notes}
 
-print("✅ Strengthened parser ready — NAT CASH, PF TKTS, UPI RFD, NET CASH sab correctly handle honge")
+def _write_extracted(ex):
+    """Phase 2: sheets me likho (lock ke andar, ek-ek karke, har kaam par hard deadline). Summary text lautata hai."""
+    if ex.get("early"):
+        return ex["early"]
+    agg, notes = ex["agg"], ex["notes"]
+    lines = []
+    all_ok = True
+    with _process_lock(PROCESS_LOCK_TIMEOUT, "sheet-write") as token:
+        for fn, payload, name in ((update_google_sheet, agg if (agg["prs"] or agg["uts"]) else None, "UTS/PRS"),
+                                  (update_osop_sheet, agg["osop"], "OSOP"),
+                                  (update_iwow_sheet, agg["goods"], "IWOW")):
+            if not payload:
+                continue
+            if token is not None:
+                PROCESS_LOCK.renew(token, LEASE_SECS)
+            t0 = time.time()
+            try:
+                ok, rep = run_with_deadline(f"sheet:{name}", fn, (payload,), SHEET_OP_TIMEOUT)
+                lines.extend(rep)
+                if not ok:
+                    all_ok = False
+                print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
+            except TimeoutError:
+                all_ok = False
+                lines.append(f"❌ {name}: Google Sheets {SHEET_OP_TIMEOUT}s me jawab nahi diya — data likha NAHI gaya. "
+                             f"Thodi der baad ye message dobara bhejein")
+            except _Cancelled:
+                all_ok = False
+                lines.append(f"❌ {name}: update cancel hua (deadline) — data likha NAHI gaya, dobara bhejein")
+            except Exception as e:
+                all_ok = False
+                print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
+                reset_caches()
+                lines.append(f"❌ {name} update fail: {e}")
+    lines.extend(f"ℹ️ {n}" for n in dict.fromkeys(notes))
+    result = "\n".join(lines) if lines else "⚠️ Kuch update nahi hua."
+    if not all_ok and "❌" not in result:
+        result = "❌ Ek ya zyada sheet updates fail hue; message ID complete mark nahi hui.\n" + result
+    return result
+
+def process_incoming(text):
+    return _write_extracted(_extract_text(text))
+
+# ==============================================
+# WHATSAPP + WEBHOOK
+# ==============================================
+def _chunk_text(text, limit=3800):
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text]
+    chunks, cur = [], ""
+    for ln in text.split("\n"):
+        if len(cur) + len(ln) + 1 > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += (ln[:limit] + "\n")
+    if cur.strip():
+        chunks.append(cur.rstrip("\n"))
+    return chunks
+
+_REPLY_LOCK = threading.Lock()
+_LAST_REPLY = {}
+
+def _wa_error_code(r):
+    try:
+        return int((r.json().get("error") or {}).get("code") or 0)
+    except Exception:
+        return 0
+
+def send_whatsapp(to, text, phone_id=None):
+    """
+    Reply hamesha usi phone_number_id se bhejo jis par message aaya tha
+    (webhook payload: value.metadata.phone_number_id). Env ki PHONE_NUMBER_ID sirf fallback hai.
+    Replies ek-ek karke thode gap se jaate hain; Meta ka "pair rate limit" (131056/130429) aaye to dobara try.
+    """
+    pid = str(phone_id or PHONE_NUMBER_ID or "").strip()
+    if not (SEND_REPLY and WHATSAPP_TOKEN and pid and to):
+        print(f"ℹ️ Reply skip: SEND_REPLY={SEND_REPLY} token={bool(WHATSAPP_TOKEN)} phone_id={pid or 'missing'} to={bool(to)}")
+        return False
+    url = f"https://graph.facebook.com/{GRAPH_VERSION}/{pid}/messages"
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}", "Content-Type": "application/json"}
+    ok_all = True
+    with _REPLY_LOCK:
+        for chunk in _chunk_text(text):
+            wait = _LAST_REPLY.get(to, 0) + REPLY_GAP - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            payload = {"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": chunk}}
+            sent = False
+            for attempt in range(3):
+                try:
+                    r = requests.post(url, headers=headers, json=payload, timeout=30)
+                except Exception as e:
+                    print(f"❌ WhatsApp reply exception: {e}")
+                    time.sleep(2)
+                    continue
+                _LAST_REPLY[to] = time.time()
+                if r.status_code < 300:
+                    sent = True
+                    break
+                code = _wa_error_code(r)
+                print(f"❌ WhatsApp reply error {r.status_code} (phone_id={pid}): {r.text[:300]}")
+                if code in (131056, 130429, 131048) and attempt < 2:
+                    print("ℹ️ WhatsApp rate limit — 7 sec baad dobara bhej rahe hain")
+                    time.sleep(7)
+                    continue
+                if r.status_code == 400 and "does not exist" in r.text:
+                    print("💡 Hint: PHONE_NUMBER_ID galat hai ya token us number ka access nahi rakhta. "
+                          "Meta → WhatsApp → API Setup me 'Phone number ID' copy karein (WABA ID nahi), "
+                          "aur token me whatsapp_business_messaging permission honi chahiye.")
+                if r.status_code == 400 and ("Authorization Error" in r.text or code == 100):
+                    print("💡 Hint: Meta 'Authorization Error' — WHATSAPP_TOKEN is phone number (ID {}) ke liye authorized nahi hai. "
+                          "Token usi app/WhatsApp Business Account ka hona chahiye jiska ye number hai: System User token banayein, "
+                          "WhatsApp account asset assign karein, permissions whatsapp_business_messaging + whatsapp_business_management dein.".format(pid))
+                if r.status_code in (401, 403):
+                    print("💡 Hint: WHATSAPP_TOKEN expire/invalid hai — permanent System User token use karein.")
+                break
+            if not sent:
+                ok_all = False
+                break
+    return ok_all
+
+def _message_text(m):
+    """WhatsApp message se text nikalo: text, ya image/document/video ka caption, button/list reply."""
+    t = m.get("type")
+    if t == "text":
+        return ((m.get("text") or {}).get("body") or "").strip()
+    if t in ("image", "document", "video", "audio"):
+        return ((m.get(t) or {}).get("caption") or "").strip()
+    if t == "button":
+        return ((m.get("button") or {}).get("text") or "").strip()
+    if t == "interactive":
+        ir = m.get("interactive") or {}
+        rep_ = ir.get("button_reply") or ir.get("list_reply") or {}
+        return (rep_.get("title") or "").strip()
+    return ""
+
+def _remember(text, summary, secs, reply_to=None):
+    try:
+        RECENT_LOG.append({"time_ist": ist_now().strftime("%d/%m %H:%M:%S"), "secs": round(secs, 1),
+                           "from": str(reply_to or "")[-4:], "text": str(text)[:300], "result": str(summary)[:600]})
+    except Exception:
+        pass
+
+def handle_message(text, reply_to=None, phone_id=None, msg_id=None):
+    t0 = time.time()
+    try:
+        summary = process_incoming(text)
+    except BaseException as e:
+        print(f"❌ process_incoming error: {e}")
+        summary = f"❌ Processing me error aaya: {e}"
+    _remember(text, summary, time.time() - t0, reply_to)
+    print("📝 Summary:\n" + summary)
+    _finish_message_id(msg_id, _processing_succeeded(summary))
+    if reply_to:
+        send_whatsapp(reply_to, summary, phone_id)
+    return summary
+
+MESSAGE_EXECUTOR = ThreadPoolExecutor(max_workers=max(1, MSG_WORKERS), thread_name_prefix="msg")
+_BATCH = {}
+_BATCH_LOCK = threading.Lock()
+
+def _safe_extract(text):
+    try:
+        return _extract_text(text)
+    except BaseException as e:
+        print(f"❌ extract error: {e}")
+        return {"early": f"❌ Processing me error aaya: {e}"}
+
+def _label_for(ex, text):
+    names = []
+    agg = ex.get("agg")
+    if agg:
+        names += list(agg["prs"].keys()) + list(agg["uts"].keys())
+        names += [str(g.get("to_stn") or "") for g in agg["goods"]]
+        names += [str(o.get("station") or "") for o in agg["osop"]]
+    names = [n for n in dict.fromkeys(names) if n]
+    if names:
+        return ", ".join(names[:6])
+    first = next((ln.strip() for ln in str(text).splitlines() if ln.strip()), "")
+    return first[:30]
+
+def handle_batch(texts, reply_to=None, phone_id=None, message_ids=None):
+    """Ek saath aaye kai messages: pehle sabka Gemini/parsing saath-saath, phir sheet me ek-ek karke (order me), ek combined reply."""
+    try:
+        pairs = [(t.strip(), mid) for t, mid in zip(texts, message_ids or [None] * len(texts)) if t and t.strip()]
+        ids_by_text = {}
+        for t, mid in pairs:
+            ids_by_text.setdefault(t, []).append(mid)
+        uniq = list(ids_by_text)
+        if not uniq:
+            return ""
+        if len(uniq) == 1:
+            mids = ids_by_text[uniq[0]]
+            result = handle_message(uniq[0], reply_to, phone_id, mids[0] if mids else None)
+            for mid in mids[1:]:
+                _finish_message_id(mid, _processing_succeeded(result))
+            return result
+        t0 = time.time()
+        print(f"📨 Batch: {len(uniq)} messages ek saath")
+        with ThreadPoolExecutor(max_workers=min(GEMINI_PARALLEL, len(uniq))) as pool:
+            extracted = list(pool.map(_safe_extract, uniq))
+        parts = [f"📨 {len(uniq)} messages process hue"]
+        for i, (text, ex) in enumerate(zip(uniq, extracted), 1):
+            t1 = time.time()
+            try:
+                summary = _write_extracted(ex)
+            except BaseException as e:
+                print(f"❌ write error: {e}")
+                reset_caches()
+                summary = f"❌ Sheet update me error aaya: {e}"
+            _remember(text, summary, time.time() - t1, reply_to)
+            for mid in ids_by_text.get(text, []):
+                _finish_message_id(mid, _processing_succeeded(summary))
+            parts.append(f"━━ {i}) {_label_for(ex, text)}\n{summary}")
+        reply = "\n\n".join(parts)
+        print(f"📝 Batch summary ({time.time() - t0:.0f}s):\n" + reply)
+        if reply_to:
+            send_whatsapp(reply_to, reply, phone_id)
+        return reply
+    except BaseException as e:
+        print(f"❌ handle_batch error: {e}")
+        for mid in (message_ids or []):
+            _finish_message_id(mid, False)
+        return ""
+
+def _batch_waiter(key):
+    while True:
+        time.sleep(0.4)
+        now = time.time()
+        with _BATCH_LOCK:
+            b = _BATCH.get(key)
+            if b is None:
+                return
+            if now - b["last"] >= BATCH_WINDOW or now - b["first"] >= BATCH_MAX_WAIT or len(b["texts"]) >= 60:
+                _BATCH.pop(key, None)
+                break
+    try:
+        MESSAGE_EXECUTOR.submit(handle_batch, b["texts"], key, b["pid"], b.get("ids", []))
+    except Exception as e:
+        print(f"❌ Batch queue submit fail: {e}")
+        for mid in b.get("ids", []):
+            _finish_message_id(mid, False)
+
+def enqueue_message(text, reply_to, phone_id, msg_id=None):
+    """Webhook se aaya message: bounded workers + (same sender ke) messages ka group."""
+    if BATCH_WINDOW <= 0 or not reply_to:
+        try:
+            MESSAGE_EXECUTOR.submit(handle_message, text, reply_to, phone_id, msg_id)
+        except Exception:
+            _finish_message_id(msg_id, False)
+            raise
+        return
+    now = time.time()
+    with _BATCH_LOCK:
+        b = _BATCH.get(reply_to)
+        if b is None:
+            _BATCH[reply_to] = {"texts": [text], "ids": [msg_id], "first": now, "last": now, "pid": phone_id}
+            start = True
+        else:
+            b["texts"].append(text)
+            b.setdefault("ids", []).append(msg_id)
+            b["last"] = now
+            start = False
+    if start:
+        threading.Thread(target=_batch_waiter, args=(reply_to,), daemon=True).start()
+
+@app.route("/", methods=["GET"])
+def home():
+    return "Bot is running ✅", 200
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "time_ist": ist_now().strftime("%d/%m/%Y %H:%M")}), 200
+
+@app.route("/recent", methods=["GET"])
+def recent():
+    """Pichle 40 messages ka natija (debug): /recent?token=<VERIFY_TOKEN>"""
+    if not VERIFY_TOKEN or request.args.get("token") != VERIFY_TOKEN:
+        return "Forbidden", 403
+    return jsonify(list(RECENT_LOG)), 200
+
+def _net_check(host):
+    out = {"host": host}
+    t0 = time.time()
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except Exception as e:
+        out["dns"] = f"FAIL {type(e).__name__}: {e}"
+        return out
+    out["dns"] = f"ok {int((time.time() - t0) * 1000)}ms"
+    for fam, label in ((socket.AF_INET, "ipv4"), (socket.AF_INET6, "ipv6")):
+        addrs = [i[4] for i in infos if i[0] == fam]
+        if not addrs:
+            out[label] = "no address"
+            continue
+        t1 = time.time()
+        try:
+            so = socket.socket(fam, socket.SOCK_STREAM)
+            so.settimeout(4)
+            so.connect(addrs[0])
+            so.close()
+            out[label] = f"ok {int((time.time() - t1) * 1000)}ms"
+        except Exception as e:
+            out[label] = f"FAIL {type(e).__name__} after {int((time.time() - t1) * 1000)}ms"
+    return out
+
+def _diag_gemini():
+    t0 = time.time()
+    payload = {"contents": [{"parts": [{"text": "reply with one word: ok"}]}],
+               "generationConfig": {"maxOutputTokens": 32, "temperature": 0}}
+    if "2.5" in GEMINI_MODEL:
+        payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+    r = _GEMINI_SESSION.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                             json=payload, headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                             timeout=(GEMINI_CONNECT_TIMEOUT, 25))
+    return f"HTTP {r.status_code} in {time.time() - t0:.1f}s"
+
+def _diag_sheet():
+    t0 = time.time()
+    sh = get_sheet()
+    if not sh:
+        return "FAIL: sheet connect nahi hui"
+    v = sh.acell("A1").value
+    return f"ok in {time.time() - t0:.1f}s (A1={str(v)[:20]!r})"
+
+def _diag_payload(deep=False):
+    hosts = ["generativelanguage.googleapis.com", "sheets.googleapis.com", "oauth2.googleapis.com", "graph.facebook.com"]
+    with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+        futs = [ex.submit(_net_check, h) for h in hosts]
+        net = []
+        for h, f in zip(hosts, futs):
+            try:
+                net.append(f.result(timeout=15))
+            except Exception as e:
+                net.append({"host": h, "error": f"{type(e).__name__}"})
+    now = time.time()
+    with _OPS_LOCK:
+        ops = [{"name": v["name"], "age_s": round(now - v["start"], 1), "thread": v["tname"]} for v in _OPS.values()]
+    try:
+        backlog = MESSAGE_EXECUTOR._work_queue.qsize()
+    except Exception:
+        backlog = None
+    out = {
+        "time_ist": ist_now().strftime("%d/%m/%Y %H:%M:%S"),
+        "network": net,
+        "ops_in_flight": ops,
+        "sheet_lock": PROCESS_LOCK.info(),
+        "executor_backlog": backlog,
+        "threads": threading.active_count(),
+        "gemini_cooldown_s": round(_gemini_cooldown_remaining(), 1),
+        "config": {"ipv4_only": os.environ.get("FORCE_IPV4", "1") != "0", "gemini_models": _gemini_models(),
+                   "gemini_budget_s": GEMINI_TOTAL_BUDGET, "sheet_op_timeout_s": SHEET_OP_TIMEOUT,
+                   "lease_s": LEASE_SECS, "batch_window_s": BATCH_WINDOW, "google_timeout_s": GOOGLE_TIMEOUT},
+        "recent_failed": sum(1 for r in list(RECENT_LOG) if "❌" in str(r.get("result", ""))),
+    }
+    if deep:
+        for key, fn, tmo in (("gemini_ping", _diag_gemini, 30), ("sheet_ping", _diag_sheet, 40)):
+            try:
+                out[key] = run_with_deadline(f"diag-{key}", fn, (), tmo)
+            except BaseException as e:
+                out[key] = f"FAIL {type(e).__name__}: {e}"
+    return out
+
+@app.route("/diag", methods=["GET"])
+def diag():
+    """Poori sehat ki report: /diag?token=<VERIFY_TOKEN>  (aur &deep=1 se Gemini + Sheet ka asli test)"""
+    if not VERIFY_TOKEN or request.args.get("token") != VERIFY_TOKEN:
+        return "Forbidden", 403
+    return jsonify(_diag_payload(request.args.get("deep") == "1")), 200
+
+@app.route("/webhook", methods=["GET"])
+def webhook_verify():
+    mode = request.args.get("hub.mode")
+    token = request.args.get("hub.verify_token")
+    challenge = request.args.get("hub.challenge")
+    if mode == "subscribe" and challenge and VERIFY_TOKEN and token == VERIFY_TOKEN:
+        print("✅ Webhook verified")
+        return challenge, 200
+    return "Forbidden", 403
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    payload = request.get_json(silent=True) or {}
+    try:
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {}) or {}
+                # Sahi phone_number_id yahin se milta hai
+                incoming_pid = (value.get("metadata") or {}).get("phone_number_id") or ""
+                if incoming_pid and PHONE_NUMBER_ID and incoming_pid != PHONE_NUMBER_ID:
+                    print(f"⚠️ Env PHONE_NUMBER_ID ({PHONE_NUMBER_ID}) webhook ID ({incoming_pid}) se alag hai — webhook wali use hogi")
+                for m in value.get("messages", []):
+                    text = _message_text(m)
+                    if not text:
+                        print(f"ℹ️ Message type '{m.get('type')}' me text nahi — skip")
+                        continue
+                    if already_processed(m.get("id", "")):
+                        continue
+                    msg_id = m.get("id", "")
+                    try:
+                        enqueue_message(text, m.get("from"), incoming_pid or None, msg_id)
+                    except Exception:
+                        _finish_message_id(msg_id, False)
+                        raise
+    except Exception as e:
+        print(f"❌ Webhook Error: {e}")
+    return jsonify({"status": "ok"}), 200
+
+def _startup_sheet_check():
+    """Sheet connection check background me chalta hai — taaki Render/gunicorn start hote hi port khul jaye
+    (Google Sheets slow / rate-limited ho tab bhi deploy timeout na ho)."""
+    def _check():
+        s = get_sheet()
+        if s:
+            print(f"✅ Google Sheet connected: tab '{s.title}'")
+            smap = get_station_map(s)
+            print(f"✅ NTSK in station map: {'NTSK' in smap}")
+            if "NTSK" in smap:
+                print(f"   → NTSK row = {smap['NTSK']['row']}")
+    try:
+        run_with_deadline("startup-sheet-check", _check, (), 60)
+    except BaseException as e:
+        print(f"⚠️ Startup sheet check failed: {type(e).__name__}: {e}")
+
+def startup_check():
+    print("========== STARTUP CHECK ==========")
+    try:
+        print(f"SHEET_NAME      : {SHEET_NAME}")
+        print(f"GEMINI_API_KEY  : {bool(GEMINI_API_KEY)}  models={_gemini_models()} think={GEMINI_THINK_FAST}/{GEMINI_THINK_DEEP}")
+        print(f"CREDENTIALS     : {bool(GOOGLE_CREDENTIALS_STR or GOOGLE_CREDENTIALS_B64)}")
+        print(f"IWOW_GRACE_HOUR : {IWOW_GRACE_HOUR}:00 IST")
+        print(f"WA REPLY        : {SEND_REPLY and bool(WHATSAPP_TOKEN)} (phone_id env={'set' if PHONE_NUMBER_ID else 'not set — webhook se auto lega'})")
+        print(f"IST_NOW         : {ist_now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"NETWORK         : ipv4_only={os.environ.get('FORCE_IPV4', '1') != '0'} gemini_budget={GEMINI_TOTAL_BUDGET}s google_timeout={GOOGLE_TIMEOUT}s")
+        print(f"BATCH           : window={BATCH_WINDOW}s workers={MSG_WORKERS} gemini_parallel={GEMINI_PARALLEL}")
+        # pehle se process hue messages load karo (sleep ke baad dubara na likhe)
+        _load_processed()
+        print(f"PROCESSED_MSGS  : {len(PROCESSED_MSG_IDS)} IDs loaded (7 din tak yaad)")
+    except Exception as e:
+        print(f"⚠️ Startup info print failed: {e}")
+    threading.Thread(target=_startup_sheet_check, daemon=True).start()
+    threading.Thread(target=_watchdog, daemon=True, name="watchdog").start()
+    print("===================================")
+
+startup_check()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
+# ===== END OF app.py =====
