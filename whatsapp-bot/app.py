@@ -39,7 +39,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_REVIEW_MODEL = os.environ.get("GEMINI_REVIEW_MODEL", "gemini-2.5-pro")
 GEMINI_FALLBACK_MODELS = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash")
-GEMINI_THINK = int(os.environ.get("GEMINI_THINK_DEEP", "8192"))
+GEMINI_THINK = int(os.environ.get("GEMINI_THINK_DEEP", "16384"))
 GEMINI_MAX_OUT = int(os.environ.get("GEMINI_MAX_OUT", "32768"))
 GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "60"))
 GEMINI_BUDGET = int(os.environ.get("GEMINI_TOTAL_BUDGET", "100"))     # ek Gemini call ka kul time (sec)
@@ -79,8 +79,29 @@ STATIONS = {
     "KRHT": "Kharahat", "CCIB": "CCIB", "MRLB": "Mal Bazar", "BLZ": "Badarpur Jn",
     "FCGC": "FCI Siding", "KNNN": "Kanun",
 }
-_EXTRA_NAMES = {"SIVASAGAR": "SRTN", "SIVASAGAR TOWN": "SRTN", "SIBSAGAR": "SRTN", "BOGINADI": "BGND",
-                "TIN SUKIA": "TSK", "NEWTINSUKIA": "NTSK", "MORAN HAT": "MRHT", "MURKONG SELEK": "MZS"}
+# Sheet / message me station ke jitne bhi naam chalte hain (code, poora naam, local spelling)
+STATION_ALIASES = {
+    "DBRT": ["DIBRUGARH TOWN"], "DBRG": ["DIBRUGARH", "DIBRUGARH JN"],
+    "NTSK": ["NEW TINSUKIA", "NEW TINSUKIA JN", "NEWTINSUKIA", "NEW TINSUKIA JUNCTION"],
+    "TSK": ["TINSUKIA", "TINSUKIA JN", "TIN SUKIA", "TINSUKIA TOWN"], "MXN": ["MARIANI", "MARIANI JN"],
+    "JTTN": ["JORHAT TOWN", "JORHAT"], "SRTN": ["SIBSAGAR TOWN", "SIVASAGAR TOWN", "SIBSAGAR", "SIVASAGAR"],
+    "SLGR": ["SIMALUGURI", "SIMALUGURI JN"], "GLGT": ["GOLAGHAT"], "MRHT": ["MORANHAT", "MORAN HAT"],
+    "NAM": ["NAMRUP"], "NHK": ["NAHARKATIYA", "NAHARKATIA"], "FKG": ["FURKATING", "FURKATING JN"],
+    "AGI": ["AMGURI", "AMGURI JN", "AMGURI JUNCTION"], "DJG": ["DULIAJAN"], "LEDO": [], "MRG": ["MARGHERITA"],
+    "DBY": ["DIGBOI"], "MJN": ["MAKUM", "MAKUM JN"], "TTB": ["TITABAR"], "BOJ": ["BHOJO"], "BFD": ["BORHAT"],
+    "SPK": ["SAPEKHATI"], "CHB": ["CHABUA"], "SPTR": ["SILAPATHAR"], "DMC": ["DHEMAJI"],
+    "MZS": ["MURKONGSELEK", "MURKONG SELEK"], "NLP": ["NORTH LAKHIMPUR", "N LAKHIMPUR", "NORTHLAKHIMPUR"],
+    "LBI": ["LILABARI"], "BGND": ["BAGINADI", "BOGINADI"], "LMY": ["LAIMEKURI"], "SRPN": ["SRIPANI"],
+    "SMCP": ["SIMEN CHAPARI", "SIMENCHAPARI"], "TQM": ["TELAM"], "GOM": ["GOGAMUKH"], "BDLN": ["BORDOLONI"],
+    "CKW": ["CHALKHOA"], "LHL": ["LAHOAL"], "DKM": ["DIKOM"], "PNT": ["PANITOLA"], "TII": ["TINGRAI"],
+    "LXA": ["LAKSWA", "LAKUA"], "SFR": ["SAFRAI"], "SLX": ["SELENG HAT", "SELENGHAT"], "NMT": ["NAMTIALI"],
+    "ROING": [], "TEZU": [], "CGF": ["CHARIALI"], "DMGN": ["DHAMALGAON", "DHAMALGAON JN"], "TNGN": ["TANGANI"],
+    "NSBG": ["NEW SISIBORGAON", "SISIBORGAON"], "KOWN": ["KHOWANG"], "NCH": ["NAKACHARI"], "CMA": ["CINNAMARA"],
+    "KXL": ["KAMARBANDHA ALI", "KAMARBANDHAALI"], "BBGN": ["BARUA BAMUNGAON", "BARUABAMUNGAON"],
+    "BLMR": ["BHALUKMARA"], "NMGY": ["NUMALIGARH"], "KRHT": ["KHARAHAT"], "CCIB": ["CHANDI CHOWK", "CHANDICHOWKI"],
+    "MRLB": ["MAL BAZAR", "MALBAZAR", "MAL JUNCTION", "MAL JN"], "BLZ": ["BADARPUR", "BADARPUR JN"],
+    "FCGC": ["FCI SIDING"], "KNNN": ["KANNN", "KANUN"],
+}
 
 # Sheet "UTS&PRS": kaunsa field kis column me
 PRS_COLS = {"TKT": 4, "PASS": 5, "C/TKT": 6, "C/PASS": 7, "REF": 8, "NET": 9, "VCH": 10, "POS": 11, "UPI": 12}
@@ -103,17 +124,28 @@ def _norm_name(s):
     s = re.sub(r"\b(STATION|STN|JUNCTION|JN|RAILWAY|RLY)\b", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
-_BY_NAME = {_norm_name(n).replace(" ", ""): c for c, n in STATIONS.items()}
-_BY_NAME.update({k.replace(" ", ""): v for k, v in _EXTRA_NAMES.items()})
+_ALIAS_INDEX = {}
+for _c, _n in STATIONS.items():
+    for _a in [_c, _n] + STATION_ALIASES.get(_c, []):
+        _ALIAS_INDEX.setdefault(_norm_name(_a), _c)
+        _ALIAS_INDEX.setdefault(_norm_name(_a).replace(" ", ""), _c)
 
 def resolve_station(x):
+    """Station code / poora naam / local spelling → code (nahi mila to None)."""
     n = _norm_name(x)
     if not n:
         return None
     if n in STATIONS:
         return n
+    for k in (n, n.replace(" ", "")):
+        if k in _ALIAS_INDEX:
+            return _ALIAS_INDEX[k]
     k = n.replace(" ", "")
-    return k if k in STATIONS else _BY_NAME.get(k)
+    if len(k) >= 5:                                     # thoda alag spelling: sirf tab jab ek hi station match kare
+        hits = {c for a, c in _ALIAS_INDEX.items() if len(a) >= 4 and (k in a or a in k)}
+        if len(hits) == 1:
+            return next(iter(hits))
+    return None
 
 # ==============================================
 # SMALL HELPERS
@@ -224,6 +256,10 @@ def file_lock(path, timeout=5):
             f.close()
 
 _WRITE_LOCK = threading.Lock()
+_dry = threading.local()                       # /test me bina likhe sirf dikhane ke liye
+
+def is_dry():
+    return bool(getattr(_dry, "on", False))
 
 @contextlib.contextmanager
 def write_lock(wait=120):
@@ -338,6 +374,19 @@ def get_spreadsheet():
             print(f"❌ Google Sheet connection error: {e}")
             reset_caches()
             return None
+
+def commit(ws, updates, label):
+    """Cells likho (dry-run me sirf plan note karo) aur Google ke jawab se confirm karo ki kitne cells bane."""
+    if not updates:
+        return
+    if is_dry():
+        _dry.plan.extend(f"{label}  {u['range']} ← {u['values'][0][0]}" for u in updates)
+        return
+    resp = gs(ws.batch_update, updates)
+    got = resp.get("totalUpdatedCells") if isinstance(resp, dict) else None
+    print(f"✅ {label}: {len(updates)} cell bheje, Google ne {got if got is not None else '?'} update bataye")
+    if got is not None and got != len(updates):
+        raise RuntimeError(f"{label}: {len(updates)} me se sirf {got} cells likhe gaye")
 
 def get_ws(name):
     sh = get_spreadsheet()
@@ -684,7 +733,10 @@ def _station_rows(matrix):
     def add(val, row, col):
         raw = str(val).strip().upper()
         if raw and raw not in ("STN", "S/N", "TOTAL", "LINK"):
-            m.setdefault(resolve_station(raw) or raw, (row, col))
+            m.setdefault(raw, (row, col))
+            code = resolve_station(raw)
+            if code:
+                m.setdefault(code, (row, col))
     for i in range(2, min(60, len(matrix))):
         add(matrix[i][1] if len(matrix[i]) > 1 else "", i + 1, "B")
     for i in range(29, min(55, len(matrix))):
@@ -749,8 +801,7 @@ def update_revenue(rev):
                             lines.append(f"⚠️ {sheet} {stn} {fld}: sheet me {old} pehle se hai, naya {fmt(v)} — overwrite nahi kiya")
         if updates:
             try:
-                gs(ws.batch_update, updates)
-                print(f"✅ UTS&PRS: {len(updates)} cells likhe")
+                commit(ws, updates, "UTS&PRS")
             except Exception as e:
                 reset_caches()
                 return False, [f"❌ Sheet write fail: {e}"]
@@ -830,7 +881,7 @@ def update_osop(entries):
                 lines.append(f"✅ {label}: {', '.join(wrote)}")
         if updates:
             try:
-                gs(ws.batch_update, updates)
+                commit(ws, updates, "OSOP")
             except Exception as e:
                 reset_caches()
                 return False, lines + [f"❌ OSOP write fail: {e}"]
@@ -960,10 +1011,9 @@ def update_iwow(entries):
             row += 1
         if updates:
             try:
-                if row + 2 > ws.row_count:
+                if row + 2 > ws.row_count and not is_dry():
                     gs(ws.add_rows, row + 2 - ws.row_count + 20)
-                gs(ws.batch_update, updates)
-                print(f"✅ IWOW: {len(updates)} cells likhe")
+                commit(ws, updates, "IWOW")
             except Exception as e:
                 reset_caches()
                 return False, [l for l in lines if not l.startswith("✅")] + [f"❌ IWOW write fail: {e}"]
@@ -972,7 +1022,15 @@ def update_iwow(entries):
 # ==============================================
 # PIPELINE + WHATSAPP
 # ==============================================
-def process_text(text):
+def process_text(text, dry=False):
+    if dry:
+        _dry.on, _dry.plan = True, []
+    try:
+        return _process_text(text)
+    finally:
+        _dry.on = False
+
+def _process_text(text):
     res, notes = read_message(text)
     if res is None:
         return "❌ " + "; ".join(notes) + " — thodi der baad ye message dobara bhejein"
@@ -1101,7 +1159,9 @@ def webhook():
                     if not text:
                         print(f"ℹ️ Message type '{m.get('type')}' me text nahi — skip")
                         continue
+                    print(f"📥 Message mila ({m.get('from')}): {text[:80]!r}")
                     if already_done(mid):
+                        print("↩️ Ye message pehle process ho chuka hai — skip")
                         continue
                     try:
                         EXECUTOR.submit(handle_message, text, m.get("from"), pid or None, mid)
@@ -1112,11 +1172,85 @@ def webhook():
         print(f"❌ Webhook error: {e}")
     return jsonify({"status": "ok"}), 200
 
+def _json_out(obj, code=200):
+    return app.response_class(json.dumps(obj, ensure_ascii=False, indent=1, default=str),
+                              mimetype="application/json; charset=utf-8", status=code)
+
+def sheet_report():
+    """Sheet / tabs / stations ka check: kya bot sheet me har station ki row dhundh sakta hai?"""
+    out = {"sheet_name": SHEET_NAME}
+    sh = get_spreadsheet()
+    if not sh:
+        out["error"] = "Google Sheet khuli hi nahi — GOOGLE_CREDENTIALS / sheet ka naam / sheet ko service-account email se share karna check karein"
+        return out
+    tabs = [w.title for w in gs(sh.worksheets)]
+    out["tabs"] = tabs
+    out["missing_tabs"] = [t for t in ("UTS&PRS", "OSOP", "IWOW") if t not in tabs]
+    if "UTS&PRS" in tabs:
+        matrix = gs(get_ws("UTS&PRS").get_all_values)
+        rows = _station_rows(matrix)
+        found, missing = [], []
+        for code in STATIONS:
+            if code in GROUP_A:
+                ok = _find_group_row(matrix, code, GROUP_A_NAME_COLS, *GROUP_A_ROWS)
+            elif code in GROUP_B:
+                ok = _find_group_row(matrix, code, GROUP_B_NAME_COLS, *GROUP_B_ROWS)
+            else:
+                ok = rows.get(code)
+            (found if ok else missing).append(code)
+        out["stations_found_in_sheet"] = len(found)
+        out["stations_NOT_found_in_sheet"] = missing
+    return out
+
+@app.route("/diag", methods=["GET"])
+def diag():
+    """Poori jaanch: /diag?token=<VERIFY_TOKEN>  (Gemini + Google Sheet + tabs + stations)"""
+    if not VERIFY_TOKEN or request.args.get("token") != VERIFY_TOKEN:
+        return "Forbidden", 403
+    out = {"time_ist": ist_now().strftime("%d/%m/%Y %H:%M:%S"), "gemini_key_set": bool(GEMINI_API_KEY),
+           "google_credentials_set": bool(GOOGLE_CREDENTIALS_STR or GOOGLE_CREDENTIALS_B64),
+           "send_reply": SEND_REPLY, "models": _gemini_models()}
+    try:
+        t0 = time.time()
+        resp, err = _gemini_post('Reply with the JSON {"ok": true}', 0)
+        out["gemini"] = f"ok in {time.time() - t0:.1f}s" if resp else f"FAIL: {err}"
+    except Exception as e:
+        out["gemini"] = f"FAIL: {type(e).__name__}: {e}"
+    try:
+        out["sheet"] = sheet_report()
+    except Exception as e:
+        out["sheet"] = f"FAIL: {type(e).__name__}: {e}"
+    return _json_out(out)
+
+@app.route("/test", methods=["GET", "POST"])
+def test_message():
+    """Bina WhatsApp ke test: /test?token=<VERIFY_TOKEN>&text=<message>  (POST me body bhi chalegi).
+    Default me sirf DIKHATA hai ki kaunsa number kis cell me jayega; asli likhne ke liye &write=1 lagayein."""
+    if not VERIFY_TOKEN or request.args.get("token") != VERIFY_TOKEN:
+        return "Forbidden", 403
+    text = (request.values.get("text") or request.get_data(as_text=True) or "").strip()
+    if not text:
+        return _json_out({"error": "text do: /test?token=...&text=..."}, 400)
+    write = request.args.get("write") == "1"
+    summary = process_text(text, dry=not write)
+    return _json_out({"mode": "ASLI LIKHA" if write else "DRY-RUN (kuch likha nahi)", "summary": summary.split("\n"),
+                      "cells_plan": list(getattr(_dry, "plan", [])) if not write else []})
+
 def startup():
     print("========== STARTUP ==========")
     print(f"SHEET={SHEET_NAME} | GEMINI_KEY={bool(GEMINI_API_KEY)} models={_gemini_models()} | CREDS={bool(GOOGLE_CREDENTIALS_STR or GOOGLE_CREDENTIALS_B64)}")
     print(f"WA_REPLY={SEND_REPLY and bool(WHATSAPP_TOKEN)} | IST={ist_now().strftime('%Y-%m-%d %H:%M:%S')} | workers={MSG_WORKERS}")
-    threading.Thread(target=load_done_ids, daemon=True).start()      # port turant khule, sheet baad me
+    def _boot_check():
+        try:
+            rep_ = sheet_report()
+            if rep_.get("error") or rep_.get("missing_tabs") or rep_.get("stations_NOT_found_in_sheet"):
+                print("🚨 SHEET CHECK:", json.dumps(rep_, ensure_ascii=False))
+            else:
+                print(f"✅ Sheet theek: {rep_.get('stations_found_in_sheet')} stations mile, tabs {rep_.get('tabs')}")
+        except Exception as e:
+            print(f"🚨 Sheet check fail: {type(e).__name__}: {e}")
+        load_done_ids()
+    threading.Thread(target=_boot_check, daemon=True).start()        # port turant khule, sheet baad me
 
 startup()
 
