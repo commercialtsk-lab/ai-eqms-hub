@@ -77,9 +77,9 @@ GEMINI_TOTAL_BUDGET = int(os.environ.get("GEMINI_TOTAL_BUDGET", "70"))     # ek 
 # primary model fail/overload ho to ye models try hote hain (comma separated)
 GEMINI_FALLBACK_MODELS = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash")
 GOOGLE_TIMEOUT = int(os.environ.get("GOOGLE_TIMEOUT", "30"))
-PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "120"))  # lock ke liye max intezaar
+PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "300"))  # serialized sheet queue ke liye max intezaar
 LEASE_SECS = int(os.environ.get("LEASE_SECS", "100"))                       # lock itne sec baad apne aap chhoot jaata hai (renew na ho to)
-SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "75"))            # ek sheet-update ka hard deadline
+SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "240"))           # diagnostics/legacy; sheet writes synchronous
 EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", "150"))             # ek message ki parsing ka hard deadline
 STUCK_WARN_SECS = int(os.environ.get("STUCK_WARN_SECS", "40"))              # itne sec se zyada chalne wala kaam 🚨 STUCK log hoga
 WATCHDOG_INTERVAL = float(os.environ.get("WATCHDOG_INTERVAL", "15"))
@@ -87,7 +87,7 @@ RECENT_LOG = deque(maxlen=40)
 # Ek saath kai message forward hon: 3 sec ruk kar ek group (batch) me process, ek hi reply
 BATCH_WINDOW = float(os.environ.get("BATCH_WINDOW_SECS", "3"))      # 0 = batching band
 BATCH_MAX_WAIT = float(os.environ.get("BATCH_MAX_WAIT_SECS", "15"))
-MSG_WORKERS = int(os.environ.get("MSG_WORKERS", "3"))                # ek saath kitne batch/message process hon
+MSG_WORKERS = 1  # CRITICAL: ek hi batch writer; concurrent messages queue me rahenge
 GEMINI_MIN_INTERVAL = float(os.environ.get("GEMINI_MIN_INTERVAL", "0"))   # Gemini calls ke beech min seconds (0 = bina limit)
 GEMINI_ADAPT_INTERVAL = float(os.environ.get("GEMINI_ADAPT_INTERVAL", "6.5"))  # 429 aane ke baad 10 min tak itna gap
 REPLY_GAP = float(os.environ.get("REPLY_GAP_SECS", "2"))             # WhatsApp replies ke beech gap
@@ -633,7 +633,7 @@ def _watchdog():
 @contextlib.contextmanager
 def file_lock(path, timeout=None):
     """Cross-process writer lock. Lock na mile to fail closed; kabhi bina lock write nahi."""
-    timeout = float(timeout if timeout is not None else os.environ.get("SHEET_FILE_LOCK_TIMEOUT", "90"))
+    timeout = float(timeout if timeout is not None else os.environ.get("SHEET_FILE_LOCK_TIMEOUT", "300"))
     # Append mode avoids truncating a lock file another process may currently have open.
     f = open(path, "a+")
     locked = False
@@ -3087,23 +3087,24 @@ def _write_extracted(ex):
                     PROCESS_LOCK.renew(token, LEASE_SECS)
                 t0 = time.time()
                 try:
-                    ok, rep = run_with_deadline(f"sheet:{name}", fn, (payload,), SHEET_OP_TIMEOUT)
-                    lines.extend(rep)
+                    # Do not put sheet writes in run_with_deadline: Python cannot
+                    # kill a blocked worker thread. An abandoned thread would keep
+                    # the OS file lock and make later messages wait/timeout.
+                    # Execute synchronously under both locks; gs_retry has bounded
+                    # HTTP timeouts and handles transient DNS/network/API failures.
+                    op_check_cancel()
+                    ok, rep = fn(payload)
+                    lines.extend(rep or [])
                     if not ok:
                         all_ok = False
+                        if not any("❌" in str(x) for x in (rep or [])):
+                            lines.append(f"❌ {name}: sheet update returned failure; message remains retryable")
                     print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
-                except TimeoutError:
-                    all_ok = False
-                    lines.append(f"❌ {name}: Google Sheets {SHEET_OP_TIMEOUT}s me jawab nahi diya — data likha NAHI gaya. "
-                                 f"Thodi der baad ye message dobara bhejein")
-                except _Cancelled:
-                    all_ok = False
-                    lines.append(f"❌ {name}: update cancel hua (deadline) — data likha NAHI gaya, dobara bhejein")
                 except Exception as e:
                     all_ok = False
                     print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
                     reset_caches()
-                    lines.append(f"❌ {name} update fail: {e}")
+                    lines.append(f"❌ {name} update fail: {type(e).__name__}: {e}")
     except TimeoutError as e:
         print(f"❌ Sheet lock acquisition failed: {e}")
         return f"❌ {e}. Message dobara bhejein; data write nahi hua."
