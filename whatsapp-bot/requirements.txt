@@ -1,6 +1,9 @@
 flask
-gunicorn
-pywa
-google-genai
+requests
 gspread
-oauth2client
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+gunicorn
+urllib3
+python-dateutil
