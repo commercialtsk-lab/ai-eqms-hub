@@ -631,27 +631,33 @@ def _watchdog():
             print(f"⚠️ watchdog error: {e}")
 
 @contextlib.contextmanager
-def file_lock(path, timeout=3):
-    """Cross-process lock; kisi ke hamesha na chhodne par bhi max `timeout` sec baad aage badh jaata hai."""
-    f = open(path, "w")
+def file_lock(path, timeout=None):
+    """Cross-process writer lock. Lock na mile to fail closed; kabhi bina lock write nahi."""
+    timeout = float(timeout if timeout is not None else os.environ.get("SHEET_FILE_LOCK_TIMEOUT", "90"))
+    # Append mode avoids truncating a lock file another process may currently have open.
+    f = open(path, "a+")
     locked = False
+    started = time.monotonic()
     try:
-        t0 = time.time()
         while True:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
+                f.seek(0)
+                f.truncate()
+                f.write(f"pid={os.getpid()} thread={threading.current_thread().name} time={time.time():.3f}\n")
+                f.flush()
                 break
-            except OSError:
-                if time.time() - t0 > timeout:
-                    print(f"⚠️ file_lock timeout ({path}) — bina lock ke aage badh rahe hain")
-                    break
-                time.sleep(0.1)
+            except BlockingIOError:
+                elapsed = time.monotonic() - started
+                if elapsed >= timeout:
+                    raise TimeoutError(f"Sheet writer lock {path} {timeout:.0f}s me nahi mila; write roka gaya")
+                time.sleep(0.2)
         yield
     finally:
         try:
             if locked:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         finally:
             f.close()
 
@@ -790,12 +796,20 @@ def gs_retry(fn, *args, **kwargs):
             raise                                   # WorksheetNotFound etc — caller khud sambhalta hai
         except (TypeError, ValueError, KeyError, AttributeError, IndexError):
             raise                                   # programming / signature errors (retry se theek nahi honge)
-        except Exception as e:                      # network, timeout, auth-transport — dobara try
+        except Exception as e:                      # DNS/network/timeout/auth transport
             last = e
-            print(f"⚠️ Sheets call transient error ({type(e).__name__}): {e} — retry {attempt + 1}/3")
-            if attempt >= 2:
+            transient = isinstance(e, (requests.exceptions.RequestException, TimeoutError, socket.gaierror, OSError))
+            if not transient:
+                raise
+            print(f"⚠️ Sheets transient error ({type(e).__name__}): {e} — retry {attempt + 1}/5")
+            if attempt >= 4:
                 break
-            time.sleep(min(2 ** attempt, 6) + random.random())
+            # Stale pooled sessions/credentials ko agle attempt se pehle refresh karo.
+            try:
+                reset_caches()
+            except Exception:
+                pass
+            time.sleep(min(2 ** attempt, 8) + random.random())
     raise last
 
 _SH = None
@@ -2280,8 +2294,30 @@ def update_google_sheet(data):
         op_check_cancel()
         if updates:
             try:
+                op_check_cancel()
                 gs_retry(sheet.batch_update, updates)
-                print(f"✅ Batch update successful ({len(updates)} cells)")
+                # Read-back verification: write acknowledgement alone is not treated as proof.
+                op_check_cancel()
+                verify_matrix = gs_retry(sheet.get_all_values)
+                verified = 0
+                for item in updates:
+                    a1 = str(item["range"]).upper()
+                    m_a1 = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", a1)
+                    if not m_a1:
+                        raise RuntimeError(f"Invalid A1 range in write verification: {a1}")
+                    vc = 0
+                    for ch in m_a1.group(1):
+                        vc = vc * 26 + ord(ch) - 64
+                    vr = int(m_a1.group(2))
+                    expected = _to_float(item["values"][0][0])
+                    actual = ""
+                    if vr <= len(verify_matrix) and vc <= len(verify_matrix[vr - 1]):
+                        actual = verify_matrix[vr - 1][vc - 1]
+                    actual_num = _clean_num(actual)
+                    if expected is None or actual_num is None or abs(actual_num - expected) > 0.005:
+                        raise RuntimeError(f"Read-back mismatch at {item['range']}: expected {expected}, got {actual!r}")
+                    verified += 1
+                print(f"✅ Batch update + read-back verified ({verified}/{len(updates)} cells)")
             except Exception as e:
                 print(f"❌ Batch update failed: {e}")
                 reset_caches()
@@ -2975,18 +3011,26 @@ def extract_block(body, sender="", ts="", use_gemini=False):
 
 @contextlib.contextmanager
 def _process_lock(timeout=120, label=""):
-    """Sheet likhne ki baari. Holder atak jaye to lease khatam hote hi lock chhoot jaata hai; kaun pakde hai ye log me aata hai."""
+    """In-process writer lock with heartbeat; lease expiry must never allow parallel writers."""
     holder = PROCESS_LOCK.info()
     if holder:
-        print(f"⏳ Sheet lock abhi '{holder['label']}' ke paas hai ({holder['held_for']:.0f}s se) — baari ka intezaar")
+        print(f"⏳ Sheet lock '{holder['label']}' ke paas hai ({holder['held_for']:.0f}s) — baari ka intezaar")
     token = PROCESS_LOCK.acquire(LEASE_SECS, timeout, label or threading.current_thread().name)
     if token is None:
-        print("⚠️ Lock nahi mila (intezaar khatam) — bina lock ke aage badh rahe hain")
+        raise TimeoutError(f"In-process Sheet lock {timeout}s me nahi mila; write roka gaya")
+    stop_heartbeat = threading.Event()
+    def heartbeat():
+        interval = max(1.0, min(20.0, LEASE_SECS / 3.0))
+        while not stop_heartbeat.wait(interval):
+            PROCESS_LOCK.renew(token, LEASE_SECS)
+    pulse = threading.Thread(target=heartbeat, name="sheet-lock-heartbeat", daemon=True)
+    pulse.start()
     try:
         yield token
     finally:
-        if token is not None:
-            PROCESS_LOCK.release(token)
+        stop_heartbeat.set()
+        pulse.join(timeout=2)
+        PROCESS_LOCK.release(token)
 
 def _extract_text(text):
     """Phase 1 (Gemini + parsers, sheet ko haath nahi lagata). {"early": msg} ya {"agg":..., "notes":[...]}"""
@@ -3029,33 +3073,40 @@ def _write_extracted(ex):
     agg, notes = ex["agg"], ex["notes"]
     lines = []
     all_ok = True
-    with _process_lock(PROCESS_LOCK_TIMEOUT, "sheet-write") as token:
-        for fn, payload, name in ((update_google_sheet, agg if (agg["prs"] or agg["uts"]) else None, "UTS/PRS"),
-                                  (update_osop_sheet, agg["osop"], "OSOP"),
-                                  (update_iwow_sheet, agg["goods"], "IWOW")):
-            if not payload:
-                continue
-            if token is not None:
-                PROCESS_LOCK.renew(token, LEASE_SECS)
-            t0 = time.time()
-            try:
-                ok, rep = run_with_deadline(f"sheet:{name}", fn, (payload,), SHEET_OP_TIMEOUT)
-                lines.extend(rep)
-                if not ok:
+    try:
+        lock_context = _process_lock(PROCESS_LOCK_TIMEOUT, "sheet-write")
+        with lock_context as token:
+            if token is None:
+                return "❌ Sheet lock nahi mila; koi data write nahi kiya. Message retry karein."
+            for fn, payload, name in ((update_google_sheet, agg if (agg["prs"] or agg["uts"]) else None, "UTS/PRS"),
+                                      (update_osop_sheet, agg["osop"], "OSOP"),
+                                      (update_iwow_sheet, agg["goods"], "IWOW")):
+                if not payload:
+                    continue
+                if token is not None:
+                    PROCESS_LOCK.renew(token, LEASE_SECS)
+                t0 = time.time()
+                try:
+                    ok, rep = run_with_deadline(f"sheet:{name}", fn, (payload,), SHEET_OP_TIMEOUT)
+                    lines.extend(rep)
+                    if not ok:
+                        all_ok = False
+                    print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
+                except TimeoutError:
                     all_ok = False
-                print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
-            except TimeoutError:
-                all_ok = False
-                lines.append(f"❌ {name}: Google Sheets {SHEET_OP_TIMEOUT}s me jawab nahi diya — data likha NAHI gaya. "
-                             f"Thodi der baad ye message dobara bhejein")
-            except _Cancelled:
-                all_ok = False
-                lines.append(f"❌ {name}: update cancel hua (deadline) — data likha NAHI gaya, dobara bhejein")
-            except Exception as e:
-                all_ok = False
-                print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
-                reset_caches()
-                lines.append(f"❌ {name} update fail: {e}")
+                    lines.append(f"❌ {name}: Google Sheets {SHEET_OP_TIMEOUT}s me jawab nahi diya — data likha NAHI gaya. "
+                                 f"Thodi der baad ye message dobara bhejein")
+                except _Cancelled:
+                    all_ok = False
+                    lines.append(f"❌ {name}: update cancel hua (deadline) — data likha NAHI gaya, dobara bhejein")
+                except Exception as e:
+                    all_ok = False
+                    print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
+                    reset_caches()
+                    lines.append(f"❌ {name} update fail: {e}")
+    except TimeoutError as e:
+        print(f"❌ Sheet lock acquisition failed: {e}")
+        return f"❌ {e}. Message dobara bhejein; data write nahi hua."
     lines.extend(f"ℹ️ {n}" for n in dict.fromkeys(notes))
     result = "\n".join(lines) if lines else "⚠️ Kuch update nahi hua."
     if not all_ok and "❌" not in result:
