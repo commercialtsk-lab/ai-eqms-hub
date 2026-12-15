@@ -1,10 +1,6 @@
-
 Flask
 requests
 gspread
 google-auth
-google-auth-oauthlib
-google-auth-httplib2
-gunicorn
 urllib3
-python-dateutil
+gunicorn
