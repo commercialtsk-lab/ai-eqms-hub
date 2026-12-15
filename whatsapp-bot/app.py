@@ -1690,8 +1690,19 @@ def _amount_role(label, prev):
 def _line_fields(line, prev_in=None):
     out = []
     prev = prev_in
+    # WhatsApp reports often use underscores as visual separators: DIGI ___15890.
+    # Convert them to a colon so the normal label/value matcher reads the amount.
+    line = re.sub(r"_+", ":", str(line or ""))
     # Normalize hyphenated field names before the generic label/value matcher.
-    line = re.sub(r'(?i)\b(E|N|NET|DIGI|DIGITAL|UPI)\s*-\s*(CASH|REFUND|REF|RFD)\b', r'\1 \2', str(line or ''))
+    line = re.sub(r'(?i)\b(E|N|NET|DIGI|DIGITAL|UPI)\s*-\s*(CASH|REFUND|REF|RFD)\b', r'\1 \2', line)
+    # "QR Amt" / "QR Amount" is the digital collection, not cash NET.
+    line = re.sub(r'(?i)\bQR\s+(?:AMT|AMOUNT)\b', 'UPI', line)
+    # In a combined cancellation line, PASS/PSGN after C/TKT belongs to C/PASS.
+    # Rewrite only when the cancellation-ticket label starts the same line.
+    line = re.sub(
+        r'(?i)^(\s*(?:C|CAN|CNL|CANC)\s*/?\s*(?:T|TK|TKT|TICKET)\w*\s*[-:=]+\s*\d+[\d,]*\s*[,;]\s*)(P|PS|PSG|PSGN|PSGR|PASS|PASSENGER)\w*(\s*[-:=]+)',
+        r'\1C/PASS\3', line
+    )
     # Railway shorthand: T/P=27/49 means TKT=27 and PASS=49.
     # Do not split ordinary dates, monetary fractions, or unrelated slash values.
     pair = re.search(r'(?i)(?<![A-Z0-9])T\s*/\s*P\s*[:=\-]+\s*(\d[\d,]*)\s*/\s*(\d[\d,]*)(?!\d)', str(line or ''))
@@ -2075,11 +2086,13 @@ def _parse_goods_freeform(msg):
             commodity = km.group(1) if km else ""
         line = _ff_pick(_FF_LINE, seg) or (_ff_pick(_FF_LINE, up) if len(ms) == 1 else "")
         party = _ff_pick(_FF_PARTY, seg).strip()
+        raw_time = _ff_pick(_FF_TIME, seg) or shared_time
+        parsed_time = parse_time_flexible(raw_time) if raw_time else None
         out.append({
             "from_stn": _pick_station(m.group("f")),
             "to_stn": _pick_station(m.group("t")),
             "wagons": int(m.group("n")),
-            "placement_time": _ff_pick(_FF_TIME, seg) or shared_time,
+            "placement_time": parsed_time.strftime("%H:%M") if parsed_time else raw_time,
             "placement_date": _ff_pick(_FF_DATE_L, seg) or _ff_pick(_FF_DATE_ANY, seg) or shared_date,
             "commodity": _commodity_with_party(commodity, party),
             "line": _norm_line(line) if line else "",
@@ -2847,7 +2860,7 @@ def _review_note(best, issues, miss, cov, unplaced=None, um=None):
             "spellings are normal - e.g. Tick = tickets, Digi / D/cash = digital UPI collection). Fix every problem and return the "
             "COMPLETE corrected JSON (all stations, all goods). Anything you truly cannot place goes into \"unmapped\".")
 
-def extract_block(body, sender="", ts="", use_gemini=True):
+def extract_block(body, sender="", ts="", use_gemini=False):
     source_body = str(body or "")
     print(f"\n📩 Block | sender='{sender}' | ts='{ts}'\\n{source_body[:400]}")
     # Preserve the exact incoming message for Gemini; normalize a separate copy
@@ -2867,8 +2880,7 @@ def extract_block(body, sender="", ts="", use_gemini=True):
             print(f"⚠️ Gemini output normalization issue: {type(e).__name__}: {e}")
             return None
 
-    # Gemini gets the first and primary decision. No regex result is merged into or
-    # allowed to overwrite a valid Gemini interpretation.
+    # Rule parser is the primary extraction engine. Gemini runs only when explicitly enabled.
     if use_gemini:
         try:
             raw1, err1 = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_DEEP)
@@ -2919,8 +2931,8 @@ def extract_block(body, sender="", ts="", use_gemini=True):
             except Exception as e:
                 notes.append(f"Gemini review error: {type(e).__name__}: {e}")
 
-    # Deterministic parser is a last-resort recovery path only. It is never mixed
-    # into Gemini's answer, never used to silently change Gemini's field choices.
+    # Deterministic parser is the default/primary path when Gemini is disabled,
+    # and remains the recovery path if an explicitly enabled Gemini call fails.
     if best is None:
         if use_gemini:
             notes.append("Gemini ka valid result nahi mila; recovery parser se koshish ki gayi")
