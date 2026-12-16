@@ -1171,6 +1171,12 @@ Use common sense as a guide, not as a rigid rule. For example, passenger count i
 
 Before responding, independently review the complete source and check that every meaningful number, station, section and goods detail has been accounted for. Dates, times, serial numbers, line numbers, wagon counts, weights and freight are not revenue merely because they are numeric. Do not force them into revenue fields. Keep ambiguous material in "unmapped" with enough original wording to identify it.
 
+CRITICAL MISSING-VALUE RULE:
+- NEVER output 0, 0.0, or NIL for a field merely because the source did not mention that field.
+- If a field is absent, OMIT that property entirely. Do not fill a complete schema with zeros.
+- Output numeric 0 ONLY when the source explicitly states zero for that specific field (e.g. UPI=0, MR 0, PF NIL, REFUND NIL).
+- Missing is not zero. Blank/unknown is not NIL. Do not infer NIL from silence.
+
 OUTPUT CONTRACT
 Return one valid JSON object only, with these keys:
 {
@@ -2725,6 +2731,51 @@ def coverage(d, body):
     hit = sum(1 for t in toks if any(abs(t - h) < 0.005 for h in have))
     return hit / len(toks)
 
+def _zero_is_explicit(body, fld):
+    """True only when the source explicitly assigns zero/NIL to this field."""
+    aliases = {
+        "TKT": r"(?:T\s*/?\s*TKT|TKT|TICKETS?|TKTS?)",
+        "PASS": r"(?:T\s*/?\s*PASS|PASS(?:ENGERS?)?|N\s*/?\s*P|N\s*P)",
+        "C/TKT": r"(?:C\s*/?\s*TKT|CAN(?:CELL?ATION)?\s*TKT)",
+        "C/PASS": r"(?:C\s*/?\s*PASS|CAN(?:CELL?ATION)?\s*PASS)",
+        "NET": r"(?:NET(?:\s+CASH)?|CASH(?:\s+NET)?|N\s*CASH|AMOUNT|AMT)",
+        "UPI": r"(?:UPI|E\s*CASH|ECASH|DIGI(?:TAL)?\s*CASH|QR)",
+        "REF": r"(?:REF(?:UND)?(?:\s+(?:CASH|UPI|POS))?|RFD)",
+        "VCH": r"(?:VOUCHER|VCH|VCHR)",
+        "POS": r"POS",
+        "PF": r"(?:PF|PLATFORM(?:\s*TKT|\s*TICKET)?)",
+        "MR": r"MR",
+        "MR AMT": r"(?:MR\s*/?\s*(?:AMT|AMOUNT|V|VALUE))",
+    }
+    alias = aliases.get(fld)
+    if not alias:
+        return False
+    # Require a field label and an explicit zero/NIL value nearby; never treat silence as zero.
+    pat = re.compile(r"(?<![A-Z0-9])" + alias + r"\s*(?:[:=\-]|IS)?\s*(?:₹\s*)?(?:0+(?:\.0+)?|NIL|NONE|N\.?A\.?)(?![A-Z0-9])", re.I)
+    return bool(pat.search(str(body or "")))
+
+
+def _drop_unstated_zero_fields(data, body):
+    """Remove zero placeholders for fields not explicitly reported in the source."""
+    if not isinstance(data, dict):
+        return data
+    for kind in ("prs", "uts"):
+        for station, fields in list((data.get(kind) or {}).items()):
+            if not isinstance(fields, dict):
+                continue
+            for fld, value in list(fields.items()):
+                try:
+                    is_zero = float(value) == 0.0
+                except (TypeError, ValueError):
+                    is_zero = False
+                if is_zero and not _zero_is_explicit(body, fld):
+                    fields.pop(fld, None)
+                    print(f"ℹ️ {kind.upper()} {station} {fld}: missing value kept blank (zero was not stated)")
+            if not fields:
+                data[kind].pop(station, None)
+    return data
+
+
 def _prepare_gemini(data, body, hint):
     """Normalize Gemini's interpretation without letting the regex parser overrule it."""
     d = data if isinstance(data, dict) else _empty_data()
@@ -2736,6 +2787,7 @@ def _prepare_gemini(data, body, hint):
         "unmapped": d.get("unmapped") if isinstance(d.get("unmapped"), list) else [],
     }
     d = apply_post_processing(d, body, hint, autoclassify=False)
+    d = _drop_unstated_zero_fields(d, body)
     # Merge only clearly identical goods placements; never fill missing Gemini fields
     # from a regex interpretation.
     d["goods"] = _merge_goods(d.get("goods") or [])
@@ -2744,7 +2796,8 @@ def _prepare_gemini(data, body, hint):
 
 def _prepare(data, body, hint):
     d = apply_post_processing(data or _empty_data(), body, hint)
-    return apply_fallback_fixes(d, body)
+    d = apply_fallback_fixes(d, body)
+    return _drop_unstated_zero_fields(d, body)
 
 def _field_count(d):
     n = 0
