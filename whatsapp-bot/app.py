@@ -1722,7 +1722,7 @@ def _line_fields(line, prev_in=None):
         r'\1C/PASS\3', line
     )
     # Combined UTS shorthand: MR 14 = 28993 means MR count=14 and MR amount=28993.
-    mr_pair = re.search(r'(?i)(?<![A-Z0-9])MR\s*[-:=]?\s*(\d[\d,]*)\s*=\s*(\d[\d,]*)(?!\d)', str(line or ''))
+    mr_pair = re.search(r'(?i)(?<![A-Z0-9])MR\s*[-:=]?\s*(\d[\d,]*)\s*[/=]\s*(\d[\d,]*)(?!\d)', str(line or ''))
     if mr_pair:
         mr_count, mr_amount = _to_float(mr_pair.group(1)), _to_float(mr_pair.group(2))
         pairs = []
@@ -1738,9 +1738,11 @@ def _line_fields(line, prev_in=None):
         out.extend((("TKT", _to_float(pair.group(1))), ("PASS", _to_float(pair.group(2)))))
         prev = "PASS"
         return [(k, v) for k, v in out if v is not None], prev
-    pf_pair = re.search(r'(?i)\b(?:PF\s*TKT|PF\s*TKTS|P\s*/\s*TKT)\s*[:=\-]+\s*(\d[\d,]*)(?:\s*/\s*\d[\d,]*)?', str(line or ''))
+    pf_pair = re.search(r'(?i)\b(?:PLAT(?:FORM)?\s*FORM?\s*TKT|PF\s*TKT|PF\s*TKTS|P\s*/\s*TKT)\s*[:=\- ]+\s*(\d[\d,]*)(?:\s*[=/]\s*(\d[\d,]*))?', str(line or ''))
     if pf_pair:
         value = _to_float(pf_pair.group(1))
+        # The current sheet schema has a PF-count field; the paired amount is
+        # retained as an unmapped clue for Gemini/diagnostics, never put in NET.
         return ([("PF", value)] if value is not None else []), "PF"
     for m in _KV_PAIR_RE.finditer(line):
         label, raw = m.group(1), m.group(2)
@@ -2833,7 +2835,7 @@ def _quality_issues(d, body=""):
     return issues
 
 _IGNORE_LABEL_RE = re.compile(r'\b(DATE|DT|STN|STATION|UTS|PRS|PMS|JENNY|JTBS|MISC|INWARD|OUTWARD|SCANNED|BOOKING|'
-                              r'PF|PLAT\w*|FROM|SS|SM|NO|SR|TIME|HRS?|LINE|LOAD|WEIGHT|FREIGHT)\b')
+                              r'PF|FROM|SS|SM|NO|SR|TIME|HRS?|LINE|LOAD|WEIGHT|FREIGHT)\b')
 
 def _unplaced_lines(body, hint, d):
     """Station ke andar aisi 'label number' lines jo kisi field me nahi gayi (aur number data me bhi nahi aaya)."""
@@ -2921,115 +2923,89 @@ def _review_note(best, issues, miss, cov, unplaced=None, um=None):
             "spellings are normal - e.g. Tick = tickets, Digi / D/cash = digital UPI collection). Fix every problem and return the "
             "COMPLETE corrected JSON (all stations, all goods). Anything you truly cannot place goes into \"unmapped\".")
 
-def extract_block(body, sender="", ts="", use_gemini=False):
+def extract_block(body, sender="", ts="", use_gemini=True):
+    """Rule-first extraction; call Gemini once only when deterministic checks find a real gap."""
     source_body = str(body or "")
     print(f"\n📩 Block | sender='{sender}' | ts='{ts}'\\n{source_body[:400]}")
-    # Preserve the exact incoming message for Gemini; normalize a separate copy
-    # only for station hints, quality checks and deterministic recovery.
     body = normalize_message(source_body)
     hint = guess_station_hint(body, sender)
     notes = []
-    raw1 = raw2 = None
-    err1 = ""
-
-    def gemini_candidate(raw):
-        if not isinstance(raw, dict):
-            return None
-        try:
-            return _prepare_gemini(raw, body, hint)
-        except Exception as e:
-            print(f"⚠️ Gemini output normalization issue: {type(e).__name__}: {e}")
-            return None
-
-    # Rule parser is the primary extraction engine. Gemini runs only when explicitly enabled.
-    if use_gemini:
-        try:
-            raw1, err1 = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_DEEP)
-            if err1:
-                notes.append(f"Gemini: {err1}")
-        except Exception as e:
-            err1 = f"{type(e).__name__}: {e}"
-            notes.append(f"Gemini error: {err1}")
-            print(f"⚠️ Gemini call failed: {err1}")
-
-    best = gemini_candidate(raw1)
-    source = "gemini" if best is not None else ""
-
     looks = _looks_like_data(body)
-    if use_gemini and best is not None and looks:
-        issues = _quality_issues(best, body)
-        miss = missing_stations(best, body)
-        unplaced = _unplaced_lines(body, hint, best) if _has_content(best) else []
-        unmapped = _unmapped_notes(raw1.get("unmapped"), best) if isinstance(raw1, dict) else []
-        cov = coverage(best, body) if _has_content(best) else 0.0
+    best = None
+    source = ""
 
-        # Give Gemini a second independent read when the first result appears incomplete.
-        # A valid review is preferred because it has the full source plus explicit gaps;
-        # the rule parser does not participate in choosing the answer.
-        if issues or miss or unplaced or unmapped or cov < COVERAGE_MIN:
-            review = _review_note(best, issues, miss, cov, unplaced, unmapped)
-            try:
-                raw2, err2 = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_DEEP, review=review)
-                candidate2 = gemini_candidate(raw2)
-                if candidate2 is not None:
-                    score1, cov1 = _score(best, body)
-                    score2, cov2 = _score(candidate2, body)
-                    issues1 = len(_quality_issues(best, body))
-                    issues2 = len(_quality_issues(candidate2, body))
-                    # Prefer fewer missing stations, better source-number coverage,
-                    # more mapped fields, then fewer validation issues. Keep the
-                    # original interpretation on a tie to avoid review-induced drift.
-                    rank1 = (score1[0], score1[1], score1[2], -issues1)
-                    rank2 = (score2[0], score2[1], score2[2], -issues2)
-                    if rank2 > rank1:
-                        best = candidate2
-                        source = "gemini-review"
-                        print(f"🧠 Gemini review selected: score {rank1} → {rank2}")
-                    else:
-                        print(f"🧠 Original Gemini reading retained: review score {rank2} did not beat {rank1}")
-                elif err2:
-                    notes.append(f"Gemini review: {err2}")
-            except Exception as e:
-                notes.append(f"Gemini review error: {type(e).__name__}: {e}")
+    # 1) Cheap deterministic pass. This never makes a Gemini request.
+    try:
+        parsed = _parse_kv_fallback(body, hint)
+        if parsed:
+            best = _prepare(parsed, body, hint)
+            best = _infer_missing(best, body, hint)
+            source = "rule-parser"
+    except Exception as e:
+        notes.append(f"Rule parser error: {type(e).__name__}: {e}")
+        print(f"⚠️ Rule parser error: {type(e).__name__}: {e}")
 
-    # Deterministic parser is the default/primary path when Gemini is disabled,
-    # and remains the recovery path if an explicitly enabled Gemini call fails.
     if best is None:
-        if use_gemini:
-            notes.append("Gemini ka valid result nahi mila; recovery parser se koshish ki gayi")
         try:
-            fallback = _parse_kv_fallback(body, hint)
-            if fallback:
-                best = _prepare(fallback, body, hint)
-                source = "recovery-parser"
+            best = _prepare(None, body, hint)
+            source = "local-fallback" if _has_content(best) else ""
         except Exception as e:
-            notes.append(f"Recovery parser error: {type(e).__name__}: {e}")
+            notes.append(f"Local preparation error: {type(e).__name__}: {e}")
 
     if best is None:
         best = _empty_data()
-        # Goods/OSOP fallback is allowed only when Gemini did not return usable JSON.
-        try:
-            best = _prepare(None, body, hint)
-            source = "recovery-parser"
-        except Exception as e:
-            notes.append(f"Recovery preparation error: {type(e).__name__}: {e}")
 
+    # 2) Decide whether AI is genuinely needed. Two-digit ticket/passenger counts
+    # are checked through unplaced key/value labels, not the >=3-digit coverage test.
+    issues = _quality_issues(best, body)
+    miss = missing_stations(best, body)
+    unplaced = _unplaced_lines(body, hint, best) if _has_content(best) else []
+    cov = coverage(best, body) if _has_content(best) else (0.0 if looks else 1.0)
+    has_unparsed_numbers = bool(unplaced)
+    should_use_gemini = bool(use_gemini and looks and (not _has_content(best) or issues or miss or has_unparsed_numbers or cov < COVERAGE_MIN))
+
+    # 3) One independent Gemini read of the ORIGINAL WhatsApp message, only on demand.
+    raw = None
+    if should_use_gemini:
+        gaps = []
+        if issues: gaps.append("validation issues=" + "; ".join(issues[:8]))
+        if miss: gaps.append("missing stations=" + ", ".join(miss))
+        if unplaced: gaps.append("unmapped label-number lines=" + json.dumps(unplaced[:15], ensure_ascii=False))
+        if cov < COVERAGE_MIN: gaps.append(f"numeric coverage={cov:.2f}")
+        review = ("\\n\\nPARSER QUALITY ALERT: Re-read the COMPLETE ORIGINAL MESSAGE independently. "
+                  "Do not assume the parser result is correct. Interpret every label by meaning, including abbreviations, "
+                  "misspellings and paired values such as MR=15/30160 or PLATFORM TKT 40=400. "
+                  "Return the COMPLETE structured result for every station and section. " + " | ".join(gaps))
+        try:
+            raw, err = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_FAST)
+            if err:
+                notes.append(f"Gemini fallback: {err}")
+            if isinstance(raw, dict):
+                candidate = _prepare_gemini(raw, body, hint)
+                if _has_content(candidate):
+                    # Preserve independently read AI fields, while filling only fields
+                    # Gemini omitted from the deterministic result. Explicit rule labels
+                    # remain authoritative where both engines disagree.
+                    best = reconcile(candidate, best, body) if _has_content(best) else candidate
+                    source = "gemini-fallback"
+                else:
+                    notes.append("Gemini fallback returned no usable station data")
+        except Exception as e:
+            notes.append(f"Gemini fallback error: {type(e).__name__}: {e}")
+            print(f"⚠️ Gemini fallback error: {type(e).__name__}: {e}")
+
+    # 4) Final diagnostics. Never silently invent missing values.
     issues = _quality_issues(best, body)
     miss = missing_stations(best, body)
     if miss and looks:
         notes.append(f"{', '.join(miss)}: message me station/entry mila par output me nahi aaya — source check karein")
     notes.extend(f"⚠️ {x}" for x in issues)
-
     if _has_content(best):
-        for raw in (raw2, raw1):
-            if isinstance(raw, dict) and raw.get("unmapped"):
-                notes.extend(f"⚠️ {x}" for x in _unmapped_notes(raw.get("unmapped"), best))
-                break
-        if source != "gemini" and source != "gemini-review":
-            notes.extend(f"⚠️ {x}" for x in _unknown_label_notes(body, hint, best))
-
+        if isinstance(raw, dict) and raw.get("unmapped"):
+            notes.extend(f"⚠️ {x}" for x in _unmapped_notes(raw.get("unmapped"), best))
+        notes.extend(f"⚠️ {x}" for x in _unknown_label_notes(body, hint, best))
     best_cov = coverage(best, body) if _has_content(best) else 0.0
-    print(f"🧠 Extraction engine: {source or 'none'}")
+    print(f"🧠 Extraction engine: {source or 'none'} (Gemini called={should_use_gemini})")
     print(f"✅ Final ({source or 'none'}, coverage {best_cov:.2f}, fields {_field_count(best)}):",
           json.dumps(best, ensure_ascii=False, default=str))
     return best, list(dict.fromkeys(notes))
