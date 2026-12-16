@@ -1608,15 +1608,15 @@ _FIELD_PATTERNS = [
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
     ("MR AMT", r'^MR\s*(AMT|AMOUNT)$'),
     ("MR",     r'^MR$'),
-    ("UPI",    r'^(E\s*/?\s*CAS\w*|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
-    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|TOTAL\s*(/|\s)\s*CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
+    ("UPI",    r'^(E\s*/?\s*CAS\w*|E\s+CASH|TOTAL\s+E\s+CASH|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
+    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|TOTAL\s*(/|\s)\s*(NET\s*)?CASH|TOTAL\s*NETT?\s*CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
     ("PF",     r'^(PF|PLATFORM|PLT|P\s*/?\s*TKT|PF\s*/?\s*TKT)$'),
     ("PASS",   r'^(T\s*/?\s*(PASS|PSG|PSGR|PS)\w*|(TOTAL|TTL)\s*(PASS|PSG|PSGR)\w*|PASS\w*|PSG\w*|PSNG\w*|PAX|P|TP|J\s*/?\s*(PASS|PS)\w*|N\s*/\s*P|NP|NO\s*OF\s*(PASS|PSG)\w*|T\s*/\s*P)$'),
     ("TTL",    r'^(TTL|TOTAL|TOT|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT))$'),
     ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T|TT)$'),
 ]
 
-_KV_PAIR_RE = re.compile(r'([A-Za-z][A-Za-z/ .&]*?)\s*[=:\-]*\s*(-?\d[\d,]*(?:\.\d+)?)')
+_KV_PAIR_RE = re.compile(r'([A-Za-z][A-Za-z/ .&]*?)\s*[=:\-]*\s*(?:₹|Rs\.?\s*)?\s*(-?\d[\d,]*(?:\.\d+)?)')
 _AMT_WORDS = {"AMT", "AMOUNT", "AOUNT", "AMONT", "AMNT", "AMUNT", "AMMOUNT"}
 _PLATFORM_WORDS = {"PF", "PLT", "PLATFORM", "P/TKT", "PF/TKT"}
 
@@ -1697,6 +1697,10 @@ def _amount_role(label, prev):
         return "MR AMT"
     if not head and prev == "PF":
         return "SKIP"
+    # In PRS reports an unlabeled AMOUNT immediately following cancellation
+    # counts is commonly the cancellation/refund amount (e.g. C/PASS: 6, AMOUNT: 990).
+    if not head and prev in {"C/TKT", "C/PASS"}:
+        return "REF"
     if not head or set(head) <= {"CASH", "NET"}:
         return "NET"
     return "SKIP"
@@ -1735,11 +1739,16 @@ def _line_fields(line, prev_in=None):
             continue
         fld = _label_to_field(label)
         if fld:
+            # A plain AMOUNT immediately after C/TKT or C/PASS in PRS is the
+            # cancellation/refund amount, not normal NET cash.
+            clean_lab = _clean_label(label)
+            if fld == "NET" and clean_lab in {"AMOUNT", "AMT"} and prev in {"C/TKT", "C/PASS"}:
+                fld = "REF"
             out.append((fld, num))
             prev = fld
             continue
         role = _amount_role(label, prev)
-        if role in ("MR AMT", "NET"):
+        if role in ("MR AMT", "NET", "REF"):
             out.append((role, num))
             prev = role
         else:
@@ -2187,8 +2196,10 @@ def _has_any_nonzero(vals):
     return False
 
 def _is_field_allowed(v, fld):
+    # Explicitly reported zero is valid data (e.g. PRS UPI QR = 0); it may
+    # fill an empty cell but the normal no-overwrite guard still applies.
     if v == 0:
-        return False
+        return True
     if fld in NEGATIVE_ALLOWED_FIELDS:
         return True
     return v > 0
