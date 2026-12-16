@@ -3042,7 +3042,14 @@ def _extract_text(text):
     def work(b):
         try:
             try:
-                return run_with_deadline("extract", extract_block, (b["body"], b["sender"], b["ts"]), EXTRACT_TIMEOUT)
+                # Explicitly enable selective Gemini fallback for every normal block.
+                result = run_with_deadline("extract", extract_block, (b["body"], b["sender"], b["ts"], True), EXTRACT_TIMEOUT)
+                try:
+                    d, n = result
+                    print(f"🔎 Block extraction complete: content={_has_content(d)} stations={list((d.get('prs') or {}).keys()) + list((d.get('uts') or {}).keys())} notes={len(n or [])}")
+                except Exception:
+                    print("⚠️ Block extraction returned an unexpected result shape")
+                return result
             except TimeoutError:
                 print("⏱️ Parsing time se zyada laga — Gemini chhod kar rule-parser se kar rahe hain")
                 data, notes = extract_block(b["body"], b["sender"], b["ts"], False)
@@ -3058,8 +3065,10 @@ def _extract_text(text):
     agg = _empty_data()
     notes = []
     for data, n in results:
+        print(f"🔗 Merging extracted block: content={_has_content(data)} prs={list((data.get('prs') or {}).keys())} uts={list((data.get('uts') or {}).keys())}")
         merge_data(agg, data)
         notes.extend(n)
+    print(f"📦 Extraction aggregate: prs={list(agg['prs'].keys())} uts={list(agg['uts'].keys())} osop={len(agg['osop'])} goods={len(agg['goods'])}")
     if not _has_content(agg):
         msg = "⚠️ Data samajh nahi aaya. Message check karke dobara bhejiye."
         if notes:
@@ -3094,7 +3103,9 @@ def _write_extracted(ex):
                     # Execute synchronously under both locks; gs_retry has bounded
                     # HTTP timeouts and handles transient DNS/network/API failures.
                     op_check_cancel()
+                    print(f"🚀 Starting {name} sheet write; payload_type={type(payload).__name__}; stations={list((payload or {}).keys()) if isinstance(payload, dict) else len(payload or [])}")
                     ok, rep = fn(payload)
+                    print(f"📋 {name} sheet writer returned ok={ok}; report={rep}")
                     lines.extend(rep or [])
                     if not ok:
                         all_ok = False
