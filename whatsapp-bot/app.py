@@ -1157,7 +1157,7 @@ Use the official station list as a reference for spelling and codes. Recognize s
 
 Understand fields by their real-world meaning. Interpret the sender's wording first; only then map the meaning into the available destination fields:
 - PRS/UTS revenue: ticket counts, passenger counts, cancelled counts, platform tickets, cash collections, digital/UPI collections, refunds, vouchers, POS, MR counts and MR amounts.
-- Natural label interpretation: "T/Tkt", "Tkt", "Tickets" and similar expressions mean ticket count; "T/Pass", "Pass", "Passengers" and similar expressions mean passenger count. "NET CASH", "CASH", "CASH NET" and equivalent expressions refer to net cash collection; "UPI", "Digi", "Digital" and equivalent expressions refer to digital collection. These are meaning examples, not an exhaustive vocabulary. Interpret new abbreviations from the full message context.
+- Natural label interpretation: "T/Tkt", "Tkt", "Tickets" and similar expressions mean ticket count; "T/Pass", "Pass", "Passengers" and "N/P" / "NP" in a station earnings count context mean passenger count. If a line says "GOM N/P 441 TKT 328", interpret N/P=441 as PASS and TKT=328 as TKT; do not copy 328 into PASS. "NET CASH", "CASH", "CASH NET" and equivalent expressions refer to net cash collection; "UPI", "Digi", "Digital", "E-Cash" and equivalent expressions refer to digital collection. "AMT" without a more specific label usually means the report's cash/net amount, while "MR/AMT" means MR amount and "PLATFORM TKT 40=400" means PF count 40 with amount 400 (do not put PF amount into NET or UPI). These are meaning examples, not an exhaustive vocabulary. Interpret new abbreviations from the full message context.
 - A stated "TOTAL", "GRAND TOTAL" or "TOTAL AMOUNT" is normally a cross-check/subtotal, not a separate collection field. Do not add it to NET or UPI, and do not count it twice. Check whether it equals the sum of cash and digital collections; retain the component collections as the mapped values.
 - Do not require a message to contain the words PRS or UTS if its structure and context clearly identify the report type. If report type cannot be determined, use the strongest contextual evidence and preserve uncertainty in "unmapped".
 - Distinguish cash from digital collection, collection from refund, count from rupee amount, and a section subtotal from an actual field. A grand total that merely repeats the sum of collections is not an additional collection.
@@ -1444,7 +1444,7 @@ def call_gemini(msg, sender="", ts="", hint=None, thinking=0, review=""):
         # 1st: jaisa maanga; agar jawab adhura/khali aaye to 2nd: thinking band (poora token output ke liye)
         deadline = time.time() + GEMINI_TOTAL_BUDGET
         for th in (thinking, 0):
-            resp, err = _gemini_post(prompt, th, None, deadline, GEMINI_REVIEW_MODEL if review else None)
+            resp, err = _gemini_post(prompt, th, None, deadline, None)
             if not resp:
                 return None, err
             txt, why = _gemini_text(resp)
@@ -2328,10 +2328,15 @@ def update_google_sheet(data):
                 verify_matrix = gs_retry(sheet.get_all_values)
                 verified = 0
                 for item in updates:
-                    a1 = str(item["range"]).upper()
+                    # gspread may return a sheet-qualified A1 range, e.g. 'UTS&PRS'!P37.
+                    # Verification needs only the cell coordinate; safely remove the sheet prefix.
+                    a1 = str(item["range"]).strip()
+                    if "!" in a1:
+                        a1 = a1.rsplit("!", 1)[1].strip()
+                    a1 = a1.replace("$", "").upper()
                     m_a1 = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", a1)
                     if not m_a1:
-                        raise RuntimeError(f"Invalid A1 range in write verification: {a1}")
+                        raise RuntimeError(f"Invalid A1 cell in write verification: {item['range']!r}")
                     vc = 0
                     for ch in m_a1.group(1):
                         vc = vc * 26 + ord(ch) - 64
@@ -2962,7 +2967,23 @@ def extract_block(body, sender="", ts="", use_gemini=True):
     unplaced = _unplaced_lines(body, hint, best) if _has_content(best) else []
     cov = coverage(best, body) if _has_content(best) else (0.0 if looks else 1.0)
     has_unparsed_numbers = bool(unplaced)
-    should_use_gemini = bool(use_gemini and looks and (not _has_content(best) or issues or miss or has_unparsed_numbers or cov < COVERAGE_MIN))
+    duplicate_pair_suspect = False
+    for _kind in ("prs", "uts"):
+        for _st, _fields in (best.get(_kind) or {}).items():
+            if not isinstance(_fields, dict):
+                continue
+            if ("TKT" in _fields and "PASS" in _fields and
+                abs(float(_fields["TKT"]) - float(_fields["PASS"])) < 0.005):
+                # Ask Gemini only if the source contains more than one distinct count candidate.
+                count_nums = [x for x in _big_numbers(body) if x < 10000]
+                if len(set(count_nums)) > 1:
+                    duplicate_pair_suspect = True
+            if ("NET" in _fields and "UPI" in _fields and
+                abs(float(_fields["NET"]) - float(_fields["UPI"])) < 0.005):
+                money_nums = [x for x in _big_numbers(body) if x >= 1000]
+                if len(set(money_nums)) > 1:
+                    duplicate_pair_suspect = True
+    should_use_gemini = bool(use_gemini and looks and (not _has_content(best) or issues or miss or has_unparsed_numbers or cov < COVERAGE_MIN or duplicate_pair_suspect))
 
     # 3) One independent Gemini read of the ORIGINAL WhatsApp message, only on demand.
     raw = None
@@ -2972,21 +2993,33 @@ def extract_block(body, sender="", ts="", use_gemini=True):
         if miss: gaps.append("missing stations=" + ", ".join(miss))
         if unplaced: gaps.append("unmapped label-number lines=" + json.dumps(unplaced[:15], ensure_ascii=False))
         if cov < COVERAGE_MIN: gaps.append(f"numeric coverage={cov:.2f}")
+        if duplicate_pair_suspect: gaps.append("suspicious duplicate assignment in TKT/PASS or NET/UPI; independently determine each field from original wording")
         review = ("\\n\\nPARSER QUALITY ALERT: Re-read the COMPLETE ORIGINAL MESSAGE independently. "
                   "Do not assume the parser result is correct. Interpret every label by meaning, including abbreviations, "
                   "misspellings and paired values such as MR=15/30160 or PLATFORM TKT 40=400. "
                   "Return the COMPLETE structured result for every station and section. " + " | ".join(gaps))
         try:
-            raw, err = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_FAST)
+            raw, err = call_gemini(source_body, sender, ts, hint, GEMINI_THINK_FAST, review=review)
             if err:
                 notes.append(f"Gemini fallback: {err}")
             if isinstance(raw, dict):
                 candidate = _prepare_gemini(raw, body, hint)
                 if _has_content(candidate):
-                    # Preserve independently read AI fields, while filling only fields
-                    # Gemini omitted from the deterministic result. Explicit rule labels
-                    # remain authoritative where both engines disagree.
-                    best = reconcile(candidate, best, body) if _has_content(best) else candidate
+                    # Gemini has independently re-read the ORIGINAL message.
+                    # Prefer its interpretation on conflicts; use deterministic parsing
+                    # only to fill fields Gemini genuinely omitted (never overwrite AI values).
+                    if _has_content(best):
+                        for kind in ("prs", "uts"):
+                            for st, fields in (best.get(kind) or {}).items():
+                                target = candidate[kind].setdefault(st, {})
+                                for field, value in fields.items():
+                                    if field not in target:
+                                        target[field] = value
+                        if not candidate.get("osop") and best.get("osop"):
+                            candidate["osop"] = best["osop"]
+                        if not candidate.get("goods") and best.get("goods"):
+                            candidate["goods"] = best["goods"]
+                    best = candidate
                     source = "gemini-fallback"
                 else:
                     notes.append("Gemini fallback returned no usable station data")
