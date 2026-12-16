@@ -77,9 +77,9 @@ GEMINI_TOTAL_BUDGET = int(os.environ.get("GEMINI_TOTAL_BUDGET", "70"))     # ek 
 # primary model fail/overload ho to ye models try hote hain (comma separated)
 GEMINI_FALLBACK_MODELS = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash")
 GOOGLE_TIMEOUT = int(os.environ.get("GOOGLE_TIMEOUT", "30"))
-PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "300"))  # serialized sheet queue ke liye max intezaar
+PROCESS_LOCK_TIMEOUT = int(os.environ.get("PROCESS_LOCK_TIMEOUT", "120"))  # lock ke liye max intezaar
 LEASE_SECS = int(os.environ.get("LEASE_SECS", "100"))                       # lock itne sec baad apne aap chhoot jaata hai (renew na ho to)
-SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "240"))           # diagnostics/legacy; sheet writes synchronous
+SHEET_OP_TIMEOUT = int(os.environ.get("SHEET_OP_TIMEOUT", "75"))            # ek sheet-update ka hard deadline
 EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", "150"))             # ek message ki parsing ka hard deadline
 STUCK_WARN_SECS = int(os.environ.get("STUCK_WARN_SECS", "40"))              # itne sec se zyada chalne wala kaam 🚨 STUCK log hoga
 WATCHDOG_INTERVAL = float(os.environ.get("WATCHDOG_INTERVAL", "15"))
@@ -87,7 +87,7 @@ RECENT_LOG = deque(maxlen=40)
 # Ek saath kai message forward hon: 3 sec ruk kar ek group (batch) me process, ek hi reply
 BATCH_WINDOW = float(os.environ.get("BATCH_WINDOW_SECS", "3"))      # 0 = batching band
 BATCH_MAX_WAIT = float(os.environ.get("BATCH_MAX_WAIT_SECS", "15"))
-MSG_WORKERS = 1  # CRITICAL: ek hi batch writer; concurrent messages queue me rahenge
+MSG_WORKERS = int(os.environ.get("MSG_WORKERS", "3"))                # ek saath kitne batch/message process hon
 GEMINI_MIN_INTERVAL = float(os.environ.get("GEMINI_MIN_INTERVAL", "0"))   # Gemini calls ke beech min seconds (0 = bina limit)
 GEMINI_ADAPT_INTERVAL = float(os.environ.get("GEMINI_ADAPT_INTERVAL", "6.5"))  # 429 aane ke baad 10 min tak itna gap
 REPLY_GAP = float(os.environ.get("REPLY_GAP_SECS", "2"))             # WhatsApp replies ke beech gap
@@ -456,7 +456,7 @@ def _get_meta_ws():
             # tab nahi hai → banao
             try:
                 ws = gs_retry(sh.add_worksheet, title=_PROCESSED_SHEET_TAB, rows=10, cols=3)
-                gs_retry(ws.update, _PROCESSED_CELL, [["{}"]])
+                gs_retry(ws.update, values=[["{}"]], range_name=_PROCESSED_CELL)
                 print(f"✅ '{_PROCESSED_SHEET_TAB}' tab banaya (processed message IDs ke liye)")
                 return ws
             except Exception as e:
@@ -476,17 +476,19 @@ def _load_processed():
         if ws:
             raw = gs_retry(ws.acell, _PROCESSED_CELL).value or "{}"
             data = json.loads(raw) if raw.strip().startswith("{") else {}
+            if not isinstance(data, dict):
+                raise ValueError("BotMeta!A1 must contain a JSON object")
             now = time.time()
             cleaned = {k: float(v) for k, v in data.items() if now - float(v) < _PROCESSED_MAX_AGE}
             with _PROC_LOCK:
                 PROCESSED_MSG_IDS.clear()
                 PROCESSED_MSG_IDS.update(cleaned)
+            _PROCESSED_LOADED = True
             print(f"ℹ️ Sheet se {len(cleaned)} processed message IDs load hue")
         else:
-            print("⚠️ BotMeta tab nahi mila — memory only mode")
+            print("⚠️ BotMeta tab unavailable — processed-ID load will retry")
     except Exception as e:
-        print(f"⚠️ processed IDs load fail: {e}")
-    _PROCESSED_LOADED = True
+        print(f"⚠️ processed IDs load fail (retry allowed): {e}")
 
 def _save_processed():
     """Processed IDs ko Google Sheet me save karo."""
@@ -502,7 +504,7 @@ def _save_processed():
             payload = json.dumps(cleaned)
         ws = _get_meta_ws()
         if ws:
-            gs_retry(ws.update, _PROCESSED_CELL, [[payload]])
+            gs_retry(ws.update, values=[[payload]], range_name=_PROCESSED_CELL)
             print(f"💾 {len(cleaned)} processed IDs sheet me save hue")
     except Exception as e:
         print(f"⚠️ processed IDs save fail: {e}")
@@ -631,33 +633,27 @@ def _watchdog():
             print(f"⚠️ watchdog error: {e}")
 
 @contextlib.contextmanager
-def file_lock(path, timeout=None):
-    """Cross-process writer lock. Lock na mile to fail closed; kabhi bina lock write nahi."""
-    timeout = float(timeout if timeout is not None else os.environ.get("SHEET_FILE_LOCK_TIMEOUT", "300"))
-    # Append mode avoids truncating a lock file another process may currently have open.
-    f = open(path, "a+")
+def file_lock(path, timeout=3):
+    """Cross-process lock; kisi ke hamesha na chhodne par bhi max `timeout` sec baad aage badh jaata hai."""
+    f = open(path, "w")
     locked = False
-    started = time.monotonic()
     try:
+        t0 = time.time()
         while True:
             try:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
-                f.seek(0)
-                f.truncate()
-                f.write(f"pid={os.getpid()} thread={threading.current_thread().name} time={time.time():.3f}\n")
-                f.flush()
                 break
-            except BlockingIOError:
-                elapsed = time.monotonic() - started
-                if elapsed >= timeout:
-                    raise TimeoutError(f"Sheet writer lock {path} {timeout:.0f}s me nahi mila; write roka gaya")
-                time.sleep(0.2)
+            except OSError:
+                if time.time() - t0 > timeout:
+                    print(f"⚠️ file_lock timeout ({path}) — bina lock ke aage badh rahe hain")
+                    break
+                time.sleep(0.1)
         yield
     finally:
         try:
             if locked:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(f, fcntl.LOCK_UN)
         finally:
             f.close()
 
@@ -796,20 +792,12 @@ def gs_retry(fn, *args, **kwargs):
             raise                                   # WorksheetNotFound etc — caller khud sambhalta hai
         except (TypeError, ValueError, KeyError, AttributeError, IndexError):
             raise                                   # programming / signature errors (retry se theek nahi honge)
-        except Exception as e:                      # DNS/network/timeout/auth transport
+        except Exception as e:                      # network, timeout, auth-transport — dobara try
             last = e
-            transient = isinstance(e, (requests.exceptions.RequestException, TimeoutError, socket.gaierror, OSError))
-            if not transient:
-                raise
-            print(f"⚠️ Sheets transient error ({type(e).__name__}): {e} — retry {attempt + 1}/5")
-            if attempt >= 4:
+            print(f"⚠️ Sheets call transient error ({type(e).__name__}): {e} — retry {attempt + 1}/3")
+            if attempt >= 2:
                 break
-            # Stale pooled sessions/credentials ko agle attempt se pehle refresh karo.
-            try:
-                reset_caches()
-            except Exception:
-                pass
-            time.sleep(min(2 ** attempt, 8) + random.random())
+            time.sleep(min(2 ** attempt, 6) + random.random())
     raise last
 
 _SH = None
@@ -1323,8 +1311,6 @@ def _gemini_post(prompt, thinking=0, max_tokens=None, deadline=None, first_model
             err = f"HTTP {code} ({model}): {res.text[:200]}"
             print(f"❌ Gemini {err}")
             low = (res.text or "").lower()
-            if code == 402 or "prepayment credits are depleted" in low or "insufficient prepaid" in low:
-                return None, f"Gemini billing credits khatam hain (HTTP {code}); recovery parser try kiya jayega. Credits top-up ke baad Gemini phir primary rahega."
             if code == 429:
                 if "perday" in low.replace(" ", "") or "per day" in low:
                     break                              # roz ka quota khatam → agla model
@@ -1603,20 +1589,20 @@ def _merge_goods(entries):
 _FIELD_PATTERNS = [
     ("C/TKT",  r'^((C|CAN|CNL|CANC)\s*/?\s*(T|TK|TKT|TCKT|TICKET)S?|(CANCEL\w*|CNL|CANC\w*)\s*(T|TK|TKT|TCKT|TICKET)\w*)$'),
     ("C/PASS", r'^((C|CAN|CNL|CANC)\s*/?\s*(P|PS|PSG|PSGR|PASS|PASSENGER)S?|(CANCEL\w*|CNL|CANC\w*)\s*(P|PS|PSG|PSGR|PASS)\w*)$'),
-    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?(\s*(CASH|UPI|POS|QR|DIGI(TAL)?))?$'),
+    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?$'),
     ("VCH",    r'^(VCH|VOU\w*|VOUCHER\w*)$'),
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
-    ("MR AMT", r'^MR\s*(?:/\s*|\s+)?(?:AMT|AMOUNT|V|VALUE)$'),
+    ("MR AMT", r'^MR\s*(AMT|AMOUNT)$'),
     ("MR",     r'^MR$'),
     ("UPI",    r'^(E\s*/?\s*CAS\w*|E\s+CASH|TOTAL\s+E\s+CASH|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
-    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
+    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|TOTAL\s*(/|\s)\s*(NET\s*)?CASH|TOTAL\s*NETT?\s*CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
     ("PF",     r'^(PF|PLATFORM|PLT|P\s*/?\s*TKT|PF\s*/?\s*TKT)$'),
     ("PASS",   r'^(T\s*/?\s*(PASS|PSG|PSGR|PS)\w*|(TOTAL|TTL)\s*(PASS|PSG|PSGR)\w*|PASS\w*|PSG\w*|PSNG\w*|PAX|P|TP|J\s*/?\s*(PASS|PS)\w*|N\s*/\s*P|NP|NO\s*OF\s*(PASS|PSG)\w*|T\s*/\s*P)$'),
-    ("TTL",    r'^(TTL|TOTAL|TOT|TOTAL\s*/?\s*CASH|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT))$'),
-    ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T|TT|T/T)$'),
+    ("TTL",    r'^(TTL|TOTAL|TOT|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT))$'),
+    ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T|TT)$'),
 ]
 
-_KV_PAIR_RE = re.compile(r'([A-Za-z][A-Za-z/ .&]*?)\s*[=:\-]*\s*(?:₹|Rs\.?\s*)?\s*(-?\d[\d,]*(?:\.\d+)?)')
+_KV_PAIR_RE = re.compile(r'([A-Za-z][A-Za-z/ .&]*?)\s*[=:\-]*\s*(-?\d[\d,]*(?:\.\d+)?)')
 _AMT_WORDS = {"AMT", "AMOUNT", "AOUNT", "AMONT", "AMNT", "AMUNT", "AMMOUNT"}
 _PLATFORM_WORDS = {"PF", "PLT", "PLATFORM", "P/TKT", "PF/TKT"}
 
@@ -1721,16 +1707,6 @@ def _line_fields(line, prev_in=None):
         r'(?i)^(\s*(?:C|CAN|CNL|CANC)\s*/?\s*(?:T|TK|TKT|TICKET)\w*\s*[-:=]+\s*\d+[\d,]*\s*[,;]\s*)(P|PS|PSG|PSGN|PSGR|PASS|PASSENGER)\w*(\s*[-:=]+)',
         r'\1C/PASS\3', line
     )
-    # Combined UTS shorthand: MR 14 = 28993 means MR count=14 and MR amount=28993.
-    mr_pair = re.search(r'(?i)(?<![A-Z0-9])MR\s*[-:=]?\s*(\d[\d,]*)\s*=\s*(\d[\d,]*)(?!\d)', str(line or ''))
-    if mr_pair:
-        mr_count, mr_amount = _to_float(mr_pair.group(1)), _to_float(mr_pair.group(2))
-        pairs = []
-        if mr_count is not None:
-            pairs.append(("MR", mr_count))
-        if mr_amount is not None:
-            pairs.append(("MR AMT", mr_amount))
-        return pairs, "MR AMT"
     # Railway shorthand: T/P=27/49 means TKT=27 and PASS=49.
     # Do not split ordinary dates, monetary fractions, or unrelated slash values.
     pair = re.search(r'(?i)(?<![A-Z0-9])T\s*/\s*P\s*[:=\-]+\s*(\d[\d,]*)\s*/\s*(\d[\d,]*)(?!\d)', str(line or ''))
@@ -1764,6 +1740,17 @@ def _line_fields(line, prev_in=None):
         else:
             prev = None
     return out, prev
+
+_ORPHAN_RE = re.compile(r'^\W*(?:RS\.?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:/-?|-)?\s*(?:\(\s*[A-Za-z ]{1,15}\s*\))?\W*$', re.I)
+
+_HDR_UTS_RE = re.compile(r'^\W*UTS\b\W*?(\d[\d,]*(?:\.\d+)?)', re.I)
+
+def _walk_report(body, hint=None):
+    """Message ko line-by-line chalao: har line par (line, station, section, fields). Section = prs / uts / pms / None."""
+    cur = hint
+    section = None
+    prev_line = None
+    hdr = False
     for line in str(body or "").splitlines():
         L = line.strip()
         if not L:
@@ -1867,11 +1854,7 @@ def _parse_kv_fallback(body, hint=None):
         for st, f in res[kind].items():
             f = dict(f)
             ttl = f.pop("TTL", None)
-            # TOTAL CASH ko NET tabhi banao jab alag NET CASH label na diya ho.
-            # Agar dono hain (jaise NSBG), NET CASH ki specific value jeetegi.
-            if ttl is not None and "NET" not in f:
-                f["NET"] = ttl
-            # TTL numeric count ho aur TKT na mila ho to wahi TKT ho sakta hai.
+            # TTL: rupee total ho to ignore; Pass ke bagal ki ginti ho aur TKT na mile to wahi TKT
             if ttl is not None and "TKT" not in f and "PASS" in f:
                 rupee = f.get("NET", 0) + f.get("UPI", 0)
                 if abs(ttl - rupee) > 0.5 and ttl <= f["PASS"]:
@@ -2112,13 +2095,11 @@ def _parse_goods_freeform(msg):
             commodity = km.group(1) if km else ""
         line = _ff_pick(_FF_LINE, seg) or (_ff_pick(_FF_LINE, up) if len(ms) == 1 else "")
         party = _ff_pick(_FF_PARTY, seg).strip()
-        raw_time = _ff_pick(_FF_TIME, seg) or shared_time
-        parsed_time = parse_time_flexible(raw_time) if raw_time else None
         out.append({
             "from_stn": _pick_station(m.group("f")),
             "to_stn": _pick_station(m.group("t")),
             "wagons": int(m.group("n")),
-            "placement_time": parsed_time.strftime("%H:%M") if parsed_time else raw_time,
+            "placement_time": _ff_pick(_FF_TIME, seg) or shared_time,
             "placement_date": _ff_pick(_FF_DATE_L, seg) or _ff_pick(_FF_DATE_ANY, seg) or shared_date,
             "commodity": _commodity_with_party(commodity, party),
             "line": _norm_line(line) if line else "",
@@ -2210,6 +2191,39 @@ def _is_field_allowed(v, fld):
 def _fmt_num(v):
     n = _clean_num(v)
     return str(n) if n is not None else str(v)
+
+
+def _verify_written_cells(read_values_fn, updates, label):
+    """Batch write ke baad cells dobara padho; mismatch/empty ko success mat mano."""
+    if not updates:
+        return True, []
+    try:
+        matrix = gs_retry(read_values_fn)
+    except Exception as exc:
+        return False, [f"❌ {label}: write ke baad verification read fail: {type(exc).__name__}: {exc}"]
+    problems = []
+    for item in updates:
+        try:
+            a1 = str(item.get("range", "")).split("!")[-1].replace("$", "")
+            m = re.fullmatch(r"([A-Z]+)([0-9]+)", a1.upper())
+            if not m:
+                problems.append(f"{a1 or '?'}: invalid verification range")
+                continue
+            col = 0
+            for ch in m.group(1):
+                col = col * 26 + ord(ch) - 64
+            row = int(m.group(2))
+            expected = item.get("values", [[None]])[0][0]
+            actual = matrix[row - 1][col - 1] if row <= len(matrix) and col <= len(matrix[row - 1]) else ""
+            en, an = _clean_num(expected), _clean_num(actual)
+            equal = (en is not None and an is not None and abs(en - an) < 0.005) or str(actual).strip() == str(expected).strip()
+            if not equal:
+                problems.append(f"{a1}: expected {expected!r}, read back {actual!r}")
+        except Exception as exc:
+            problems.append(f"verification error: {type(exc).__name__}: {exc}")
+    if problems:
+        return False, [f"❌ {label}: {len(problems)} cell(s) read-back mismatch — " + "; ".join(problems[:8])]
+    return True, [f"🔎 {label}: {len(updates)} cell(s) read-back verified"]
 
 def _find_group_row(matrix, code, name_cols, r1, r2):
     """Station ka row sirf us block ke andar dhundho (jaise M31:M47)."""
@@ -2308,30 +2322,13 @@ def update_google_sheet(data):
         op_check_cancel()
         if updates:
             try:
-                op_check_cancel()
                 gs_retry(sheet.batch_update, updates)
-                # Read-back verification: write acknowledgement alone is not treated as proof.
-                op_check_cancel()
-                verify_matrix = gs_retry(sheet.get_all_values)
-                verified = 0
-                for item in updates:
-                    a1 = str(item["range"]).upper()
-                    m_a1 = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", a1)
-                    if not m_a1:
-                        raise RuntimeError(f"Invalid A1 range in write verification: {a1}")
-                    vc = 0
-                    for ch in m_a1.group(1):
-                        vc = vc * 26 + ord(ch) - 64
-                    vr = int(m_a1.group(2))
-                    expected = _to_float(item["values"][0][0])
-                    actual = ""
-                    if vr <= len(verify_matrix) and vc <= len(verify_matrix[vr - 1]):
-                        actual = verify_matrix[vr - 1][vc - 1]
-                    actual_num = _clean_num(actual)
-                    if expected is None or actual_num is None or abs(actual_num - expected) > 0.005:
-                        raise RuntimeError(f"Read-back mismatch at {item['range']}: expected {expected}, got {actual!r}")
-                    verified += 1
-                print(f"✅ Batch update + read-back verified ({verified}/{len(updates)} cells)")
+                verified, verify_lines = _verify_written_cells(sheet.get_all_values, updates, "UTS/PRS")
+                lines.extend(verify_lines)
+                if not verified:
+                    reset_caches()
+                    return False, lines
+                print(f"✅ Batch update successful and verified ({len(updates)} cells)")
             except Exception as e:
                 print(f"❌ Batch update failed: {e}")
                 reset_caches()
@@ -2468,6 +2465,11 @@ def update_osop_sheet(entries):
         if updates:
             try:
                 gs_retry(ws.batch_update, updates)
+                verified, verify_lines = _verify_written_cells(ws.get_all_values, updates, "OSOP")
+                lines.extend(verify_lines)
+                if not verified:
+                    reset_caches()
+                    return False, lines
             except Exception as ex:
                 print(f"❌ OSOP write failed: {ex}")
                 reset_caches()
@@ -2642,7 +2644,12 @@ def update_iwow_sheet(entries):
                 if need > ws.row_count:
                     gs_retry(ws.add_rows, need - ws.row_count + 20)
                 gs_retry(ws.batch_update, updates)
-                print(f"✅ IWOW batch update successful ({len(updates)} cells)")
+                verified, verify_lines = _verify_written_cells(ws.get_all_values, updates, "IWOW")
+                lines.extend(verify_lines)
+                if not verified:
+                    reset_caches()
+                    return False, lines
+                print(f"✅ IWOW batch update successful and verified ({len(updates)} cells)")
             except Exception as e:
                 print(f"❌ IWOW batch update failed: {e}")
                 reset_caches()
@@ -3025,26 +3032,18 @@ def extract_block(body, sender="", ts="", use_gemini=False):
 
 @contextlib.contextmanager
 def _process_lock(timeout=120, label=""):
-    """In-process writer lock with heartbeat; lease expiry must never allow parallel writers."""
+    """Sheet likhne ki baari. Holder atak jaye to lease khatam hote hi lock chhoot jaata hai; kaun pakde hai ye log me aata hai."""
     holder = PROCESS_LOCK.info()
     if holder:
-        print(f"⏳ Sheet lock '{holder['label']}' ke paas hai ({holder['held_for']:.0f}s) — baari ka intezaar")
+        print(f"⏳ Sheet lock abhi '{holder['label']}' ke paas hai ({holder['held_for']:.0f}s se) — baari ka intezaar")
     token = PROCESS_LOCK.acquire(LEASE_SECS, timeout, label or threading.current_thread().name)
     if token is None:
-        raise TimeoutError(f"In-process Sheet lock {timeout}s me nahi mila; write roka gaya")
-    stop_heartbeat = threading.Event()
-    def heartbeat():
-        interval = max(1.0, min(20.0, LEASE_SECS / 3.0))
-        while not stop_heartbeat.wait(interval):
-            PROCESS_LOCK.renew(token, LEASE_SECS)
-    pulse = threading.Thread(target=heartbeat, name="sheet-lock-heartbeat", daemon=True)
-    pulse.start()
+        raise TimeoutError(f"Sheet processing lock {timeout}s me nahi mila; concurrent write se bachne ke liye operation roka gaya")
     try:
         yield token
     finally:
-        stop_heartbeat.set()
-        pulse.join(timeout=2)
-        PROCESS_LOCK.release(token)
+        if token is not None:
+            PROCESS_LOCK.release(token)
 
 def _extract_text(text):
     """Phase 1 (Gemini + parsers, sheet ko haath nahi lagata). {"early": msg} ya {"agg":..., "notes":[...]}"""
@@ -3087,41 +3086,33 @@ def _write_extracted(ex):
     agg, notes = ex["agg"], ex["notes"]
     lines = []
     all_ok = True
-    try:
-        lock_context = _process_lock(PROCESS_LOCK_TIMEOUT, "sheet-write")
-        with lock_context as token:
-            if token is None:
-                return "❌ Sheet lock nahi mila; koi data write nahi kiya. Message retry karein."
-            for fn, payload, name in ((update_google_sheet, agg if (agg["prs"] or agg["uts"]) else None, "UTS/PRS"),
-                                      (update_osop_sheet, agg["osop"], "OSOP"),
-                                      (update_iwow_sheet, agg["goods"], "IWOW")):
-                if not payload:
-                    continue
-                if token is not None:
-                    PROCESS_LOCK.renew(token, LEASE_SECS)
-                t0 = time.time()
-                try:
-                    # Do not put sheet writes in run_with_deadline: Python cannot
-                    # kill a blocked worker thread. An abandoned thread would keep
-                    # the OS file lock and make later messages wait/timeout.
-                    # Execute synchronously under both locks; gs_retry has bounded
-                    # HTTP timeouts and handles transient DNS/network/API failures.
-                    op_check_cancel()
-                    ok, rep = fn(payload)
-                    lines.extend(rep or [])
-                    if not ok:
-                        all_ok = False
-                        if not any("❌" in str(x) for x in (rep or [])):
-                            lines.append(f"❌ {name}: sheet update returned failure; message remains retryable")
-                    print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
-                except Exception as e:
+    with _process_lock(PROCESS_LOCK_TIMEOUT, "sheet-write") as token:
+        for fn, payload, name in ((update_google_sheet, agg if (agg["prs"] or agg["uts"]) else None, "UTS/PRS"),
+                                  (update_osop_sheet, agg["osop"], "OSOP"),
+                                  (update_iwow_sheet, agg["goods"], "IWOW")):
+            if not payload:
+                continue
+            if token is not None:
+                PROCESS_LOCK.renew(token, LEASE_SECS)
+            t0 = time.time()
+            try:
+                ok, rep = run_with_deadline(f"sheet:{name}", fn, (payload,), SHEET_OP_TIMEOUT)
+                lines.extend(rep)
+                if not ok:
                     all_ok = False
-                    print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
-                    reset_caches()
-                    lines.append(f"❌ {name} update fail: {type(e).__name__}: {e}")
-    except TimeoutError as e:
-        print(f"❌ Sheet lock acquisition failed: {e}")
-        return f"❌ {e}. Message dobara bhejein; data write nahi hua."
+                print(f"⏱️ {name} sheet update {time.time() - t0:.1f}s")
+            except TimeoutError:
+                all_ok = False
+                lines.append(f"❌ {name}: Google Sheets {SHEET_OP_TIMEOUT}s me jawab nahi diya — data likha NAHI gaya. "
+                             f"Thodi der baad ye message dobara bhejein")
+            except _Cancelled:
+                all_ok = False
+                lines.append(f"❌ {name}: update cancel hua (deadline) — data likha NAHI gaya, dobara bhejein")
+            except Exception as e:
+                all_ok = False
+                print(f"❌ {name} write crashed: {type(e).__name__}: {e}")
+                reset_caches()
+                lines.append(f"❌ {name} update fail: {e}")
     lines.extend(f"ℹ️ {n}" for n in dict.fromkeys(notes))
     result = "\n".join(lines) if lines else "⚠️ Kuch update nahi hua."
     if not all_ok and "❌" not in result:
@@ -3539,14 +3530,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
-# ===== END OF app.py (3532 lines) — agar ye line nahi dikhti to file adhoori copy hui hai =====
-_ORPHAN_RE = re.compile(r'^\W*(?:RS\.?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:/-?|-)?\s*(?:\(\s*[A-Za-z ]{1,15}\s*\))?\W*$', re.I)
-
-_HDR_UTS_RE = re.compile(r'^\W*UTS\b\W*?(\d[\d,]*(?:\.\d+)?)', re.I)
-
-def _walk_report(body, hint=None):
-    """Message ko line-by-line chalao: har line par (line, station, section, fields). Section = prs / uts / pms / None."""
-    cur = hint
-    section = None
-    prev_line = None
-    hdr = False
+# ===== END OF app.py — source baseline: user-provided 3441-line file =====
