@@ -1603,17 +1603,17 @@ def _merge_goods(entries):
 _FIELD_PATTERNS = [
     ("C/TKT",  r'^((C|CAN|CNL|CANC)\s*/?\s*(T|TK|TKT|TCKT|TICKET)S?|(CANCEL\w*|CNL|CANC\w*)\s*(T|TK|TKT|TCKT|TICKET)\w*)$'),
     ("C/PASS", r'^((C|CAN|CNL|CANC)\s*/?\s*(P|PS|PSG|PSGR|PASS|PASSENGER)S?|(CANCEL\w*|CNL|CANC\w*)\s*(P|PS|PSG|PSGR|PASS)\w*)$'),
-    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?$'),
+    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?(\s*(CASH|UPI|POS|QR|DIGI(TAL)?))?$'),
     ("VCH",    r'^(VCH|VOU\w*|VOUCHER\w*)$'),
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
-    ("MR AMT", r'^MR\s*(AMT|AMOUNT)$'),
+    ("MR AMT", r'^MR\s*(?:/\s*|\s+)?(?:AMT|AMOUNT|V|VALUE)$'),
     ("MR",     r'^MR$'),
     ("UPI",    r'^(E\s*/?\s*CAS\w*|E\s+CASH|TOTAL\s+E\s+CASH|ECAS\w*|D\s*/?\s*CAS\w*|DIGI\w*(\s*(CASH|AMT|AMOUNT|PAYMENT|PAY|COLLECTION))?|DIGITAL.*|ONLINE(\s*\w+)?|UPI.*|QR.*|PAYTM|PHONE\s*PE|PHONEPE|GPAY|G\s*PAY|BHIM|WALLET|E\s*(PAY|PAYMENT|WALLET))$'),
-    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|TOTAL\s*(/|\s)\s*(NET\s*)?CASH|TOTAL\s*NETT?\s*CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
+    ("NET",    r'^(NETT?\s*CASH|NETT?CASH|NETT?|CASH|(NETT?|CASH)\s*(AMT|AMOUNT)|N\s*/?\s*CASH(\s*(AMT|AMOUNT))?|N\s*/\s*C|J\s*/?\s*(AMOUNT|AMT))$'),
     ("PF",     r'^(PF|PLATFORM|PLT|P\s*/?\s*TKT|PF\s*/?\s*TKT)$'),
     ("PASS",   r'^(T\s*/?\s*(PASS|PSG|PSGR|PS)\w*|(TOTAL|TTL)\s*(PASS|PSG|PSGR)\w*|PASS\w*|PSG\w*|PSNG\w*|PAX|P|TP|J\s*/?\s*(PASS|PS)\w*|N\s*/\s*P|NP|NO\s*OF\s*(PASS|PSG)\w*|T\s*/\s*P)$'),
-    ("TTL",    r'^(TTL|TOTAL|TOT|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT))$'),
-    ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T|TT)$'),
+    ("TTL",    r'^(TTL|TOTAL|TOT|TOTAL\s*/?\s*CASH|GROSS(\s*(TOTAL|AMT|AMOUNT))?|GRAND\s*TOTAL|G\s*TOTAL|(TTL|TOTAL)\s*(AMT|AMOUNT))$'),
+    ("TKT",    r'^(((TOTAL|TTL|T|J)\s*/?\s*)?(TKT|TK|TCKT|TICKET|TICK|TIKT|TIKET|TIKAT|TKT)S?|T|TT|T/T)$'),
 ]
 
 _KV_PAIR_RE = re.compile(r'([A-Za-z][A-Za-z/ .&]*?)\s*[=:\-]*\s*(?:₹|Rs\.?\s*)?\s*(-?\d[\d,]*(?:\.\d+)?)')
@@ -1721,6 +1721,16 @@ def _line_fields(line, prev_in=None):
         r'(?i)^(\s*(?:C|CAN|CNL|CANC)\s*/?\s*(?:T|TK|TKT|TICKET)\w*\s*[-:=]+\s*\d+[\d,]*\s*[,;]\s*)(P|PS|PSG|PSGN|PSGR|PASS|PASSENGER)\w*(\s*[-:=]+)',
         r'\1C/PASS\3', line
     )
+    # Combined UTS shorthand: MR 14 = 28993 means MR count=14 and MR amount=28993.
+    mr_pair = re.search(r'(?i)(?<![A-Z0-9])MR\s*[-:=]?\s*(\d[\d,]*)\s*=\s*(\d[\d,]*)(?!\d)', str(line or ''))
+    if mr_pair:
+        mr_count, mr_amount = _to_float(mr_pair.group(1)), _to_float(mr_pair.group(2))
+        pairs = []
+        if mr_count is not None:
+            pairs.append(("MR", mr_count))
+        if mr_amount is not None:
+            pairs.append(("MR AMT", mr_amount))
+        return pairs, "MR AMT"
     # Railway shorthand: T/P=27/49 means TKT=27 and PASS=49.
     # Do not split ordinary dates, monetary fractions, or unrelated slash values.
     pair = re.search(r'(?i)(?<![A-Z0-9])T\s*/\s*P\s*[:=\-]+\s*(\d[\d,]*)\s*/\s*(\d[\d,]*)(?!\d)', str(line or ''))
@@ -1754,17 +1764,6 @@ def _line_fields(line, prev_in=None):
         else:
             prev = None
     return out, prev
-
-_ORPHAN_RE = re.compile(r'^\W*(?:RS\.?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:/-?|-)?\s*(?:\(\s*[A-Za-z ]{1,15}\s*\))?\W*$', re.I)
-
-_HDR_UTS_RE = re.compile(r'^\W*UTS\b\W*?(\d[\d,]*(?:\.\d+)?)', re.I)
-
-def _walk_report(body, hint=None):
-    """Message ko line-by-line chalao: har line par (line, station, section, fields). Section = prs / uts / pms / None."""
-    cur = hint
-    section = None
-    prev_line = None
-    hdr = False
     for line in str(body or "").splitlines():
         L = line.strip()
         if not L:
@@ -1868,7 +1867,11 @@ def _parse_kv_fallback(body, hint=None):
         for st, f in res[kind].items():
             f = dict(f)
             ttl = f.pop("TTL", None)
-            # TTL: rupee total ho to ignore; Pass ke bagal ki ginti ho aur TKT na mile to wahi TKT
+            # TOTAL CASH ko NET tabhi banao jab alag NET CASH label na diya ho.
+            # Agar dono hain (jaise NSBG), NET CASH ki specific value jeetegi.
+            if ttl is not None and "NET" not in f:
+                f["NET"] = ttl
+            # TTL numeric count ho aur TKT na mila ho to wahi TKT ho sakta hai.
             if ttl is not None and "TKT" not in f and "PASS" in f:
                 rupee = f.get("NET", 0) + f.get("UPI", 0)
                 if abs(ttl - rupee) > 0.5 and ttl <= f["PASS"]:
@@ -3537,3 +3540,13 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=port)
 
 # ===== END OF app.py (3532 lines) — agar ye line nahi dikhti to file adhoori copy hui hai =====
+_ORPHAN_RE = re.compile(r'^\W*(?:RS\.?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:/-?|-)?\s*(?:\(\s*[A-Za-z ]{1,15}\s*\))?\W*$', re.I)
+
+_HDR_UTS_RE = re.compile(r'^\W*UTS\b\W*?(\d[\d,]*(?:\.\d+)?)', re.I)
+
+def _walk_report(body, hint=None):
+    """Message ko line-by-line chalao: har line par (line, station, section, fields). Section = prs / uts / pms / None."""
+    cur = hint
+    section = None
+    prev_line = None
+    hdr = False
