@@ -1156,6 +1156,7 @@ For a compact daily earnings message such as a station name followed by "EARNING
 Use the official station list as a reference for spelling and codes. Recognize station codes, full names, local spellings, phonetic spellings, abbreviations, and typos. A station not in the supplied list can still be a valid station: preserve its written code/name in uppercase rather than discarding it. Use the supplied station hint only when the message itself gives no reliable station.
 
 Understand fields by their real-world meaning. Interpret the sender's wording first; only then map the meaning into the available destination fields:
+- NET SIGN RULE: For all PRS/UTS revenue NET fields, store a positive amount. A hyphen immediately after a label is commonly just a separator (for example, "NET CASH -71835" means NET=71835), not a negative accounting sign. Do not create a negative NET from separator punctuation.
 - PRS/UTS revenue: ticket counts, passenger counts, cancelled counts, platform tickets, cash collections, digital/UPI collections, refunds, vouchers, POS, MR counts and MR amounts.
 - Natural label interpretation: "T/Tkt", "Tkt", "Tickets" and similar expressions mean ticket count; "T/Pass", "Pass", "Passengers" and "N/P" / "NP" in a station earnings count context mean passenger count. If a line says "GOM N/P 441 TKT 328", interpret N/P=441 as PASS and TKT=328 as TKT; do not copy 328 into PASS. "NET CASH", "CASH", "CASH NET" and equivalent expressions refer to net cash collection; "UPI", "Digi", "Digital", "E-Cash" and equivalent expressions refer to digital collection. "AMT" without a more specific label usually means the report's cash/net amount, while "MR/AMT" means MR amount and "PLATFORM TKT 40=400" means PF count 40 with amount 400 (do not put PF amount into NET or UPI). These are meaning examples, not an exhaustive vocabulary. Interpret new abbreviations from the full message context.
 - A stated "TOTAL", "GRAND TOTAL" or "TOTAL AMOUNT" is normally a cross-check/subtotal, not a separate collection field. Do not add it to NET or UPI, and do not count it twice. Check whether it equals the sum of cash and digital collections; retain the component collections as the mapped values.
@@ -2776,6 +2777,23 @@ def _drop_unstated_zero_fields(data, body):
     return data
 
 
+def _normalize_net_sign(data):
+    """Commercial NET is stored as a positive collection; separator dashes are not negatives."""
+    if not isinstance(data, dict):
+        return data
+    for kind in ("prs", "uts"):
+        rows = data.get(kind) or {}
+        if not isinstance(rows, dict):
+            continue
+        for fields in rows.values():
+            if isinstance(fields, dict) and "NET" in fields:
+                n = _clean_num(fields.get("NET"))
+                if n is not None and n < 0:
+                    fields["NET"] = abs(n)
+                    print(f"🧾 NET sign normalized to positive: {n} → {abs(n)}")
+    return data
+
+
 def _prepare_gemini(data, body, hint):
     """Normalize Gemini's interpretation without letting the regex parser overrule it."""
     d = data if isinstance(data, dict) else _empty_data()
@@ -2787,6 +2805,7 @@ def _prepare_gemini(data, body, hint):
         "unmapped": d.get("unmapped") if isinstance(d.get("unmapped"), list) else [],
     }
     d = apply_post_processing(d, body, hint, autoclassify=False)
+    d = _normalize_net_sign(d)
     d = _drop_unstated_zero_fields(d, body)
     # Merge only clearly identical goods placements; never fill missing Gemini fields
     # from a regex interpretation.
@@ -2797,6 +2816,7 @@ def _prepare_gemini(data, body, hint):
 def _prepare(data, body, hint):
     d = apply_post_processing(data or _empty_data(), body, hint)
     d = apply_fallback_fixes(d, body)
+    d = _normalize_net_sign(d)
     return _drop_unstated_zero_fields(d, body)
 
 def _field_count(d):
