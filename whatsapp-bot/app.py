@@ -1160,6 +1160,8 @@ Understand fields by their real-world meaning. Interpret the sender's wording fi
 - Natural label interpretation: "T/Tkt", "Tkt", "Tickets" and similar expressions mean ticket count; "T/Pass", "Pass", "Passengers" and "N/P" / "NP" in a station earnings count context mean passenger count. If a line says "GOM N/P 441 TKT 328", interpret N/P=441 as PASS and TKT=328 as TKT; do not copy 328 into PASS. "NET CASH", "CASH", "CASH NET" and equivalent expressions refer to net cash collection; "UPI", "Digi", "Digital", "E-Cash" and equivalent expressions refer to digital collection. "AMT" without a more specific label usually means the report's cash/net amount, while "MR/AMT" means MR amount and "PLATFORM TKT 40=400" means PF count 40 with amount 400 (do not put PF amount into NET or UPI). These are meaning examples, not an exhaustive vocabulary. Interpret new abbreviations from the full message context.
 - A stated "TOTAL", "GRAND TOTAL" or "TOTAL AMOUNT" is normally a cross-check/subtotal, not a separate collection field. Do not add it to NET or UPI, and do not count it twice. Check whether it equals the sum of cash and digital collections; retain the component collections as the mapped values.
 - Do not require a message to contain the words PRS or UTS if its structure and context clearly identify the report type. If report type cannot be determined, use the strongest contextual evidence and preserve uncertainty in "unmapped".
+- SECTION INFERENCE IS CRITICAL: A station block containing PRS-exclusive fields such as C/TKT, C/PASS, VCH, POS or PRS REFUND is a PRS block even when the sender omitted a PRS heading. Keep its TKT, PASS, NET and UPI in that same PRS block. When a later explicit heading such as "UTS MRHT" appears, start a fresh UTS block for that station; never merge earlier PRS values into it. A new station heading starts a new station context. Apply headings forward from their position, not retroactively.
+- PAIRED CANCELLATION COUNTS: In a PRS context, shorthand such as "C/TKT=01/01" or "C/TKT 1/1" means C/TKT=1 and C/PASS=1 when the format clearly gives ticket/passenger cancellation counts. Do not treat the slash pair as a date or a single number in that context. If the meaning is not clear, preserve it as unmapped instead of guessing.
 - Distinguish cash from digital collection, collection from refund, count from rupee amount, and a section subtotal from an actual field. A grand total that merely repeats the sum of collections is not an additional collection.
 - PRS REFUND AGGREGATION (MANDATORY): For each station and PRS section, add every explicitly stated refund component into the single PRS "REF" field. This includes CASH REFUND, POS REFUND, UPI REFUND, QR REFUND, DIGITAL/E-CASH REFUND, CARD REFUND, RFD and any other clearly identified PRS refund amount, even when they appear on separate lines or under a combined heading such as "Refund (CASH+POS+UPI)". The PRS REF value must be the arithmetic sum of all those PRS refund components, not just the first or largest component. Do not subtract refunds from NET, UPI or any collection field. Do not add UTS refunds to PRS refunds; keep each section and station separate. If the message already gives one combined refund total, use that total once and do not add its component figures again. Never double-count a component.
 - Interpret abbreviations, misspellings, shorthand, mixed labels and unlabeled continuation values using context. A number must not be copied into multiple fields unless the source clearly represents separate amounts.
@@ -1613,7 +1615,7 @@ def _merge_goods(entries):
 _FIELD_PATTERNS = [
     ("C/TKT",  r'^((C|CAN|CNL|CANC)\s*/?\s*(T|TK|TKT|TCKT|TICKET)S?|(CANCEL\w*|CNL|CANC\w*)\s*(T|TK|TKT|TCKT|TICKET)\w*)$'),
     ("C/PASS", r'^((C|CAN|CNL|CANC)\s*/?\s*(P|PS|PSG|PSGR|PASS|PASSENGER)S?|(CANCEL\w*|CNL|CANC\w*)\s*(P|PS|PSG|PSGR|PASS)\w*)$'),
-    ("REF",    r'^((UPI|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?(\s*(CASH|UPI|POS|QR|DIGI(TAL)?))?$'),
+    ("REF",    r'^((UPI|U\s*/?|POS|QR|CARD|DIGI(TAL)?|D\s*/?\s*(CASH)?|ONLINE|E\s*/?\s*CASH|ECASH|NET|CASH)\s*)?(REF|RFD|REFUND)\w*(\s*(AMT|AMOUNT))?(\s*(CASH|UPI|POS|QR|DIGI(TAL)?))?$'),
     ("VCH",    r'^(VCH|VOU\w*|VOUCHER\w*)$'),
     ("POS",    r'^POS(\s*(AMT|AMOUNT))?$'),
     ("MR AMT", r'^MR\s*(?:/\s*|\s+)?(?:AMT|AMOUNT|V|VALUE)$'),
@@ -1731,6 +1733,17 @@ def _line_fields(line, prev_in=None):
         r'(?i)^(\s*(?:C|CAN|CNL|CANC)\s*/?\s*(?:T|TK|TKT|TICKET)\w*\s*[-:=]+\s*\d+[\d,]*\s*[,;]\s*)(P|PS|PSG|PSGN|PSGR|PASS|PASSENGER)\w*(\s*[-:=]+)',
         r'\1C/PASS\3', line
     )
+    # Paired PRS cancellation shorthand: C/TKT=01/01 means one cancelled ticket and one cancelled passenger.
+    # Only apply to an explicitly labelled cancellation-ticket pair, never to dates or ordinary amounts.
+    cancel_pair = re.search(
+        r'(?i)(?<![A-Z0-9])C\s*/?\s*TKT\s*[-:=]+\s*(\d[\d,]*)\s*/\s*(\d[\d,]*)(?!\d)',
+        str(line or '')
+    )
+    if cancel_pair:
+        return [
+            ("C/TKT", _to_float(cancel_pair.group(1))),
+            ("C/PASS", _to_float(cancel_pair.group(2))),
+        ], "C/PASS"
     # Combined UTS shorthand: MR 14 = 28993 means MR count=14 and MR amount=28993.
     mr_pair = re.search(r'(?i)(?<![A-Z0-9])MR\s*[-:=]?\s*(\d[\d,]*)\s*[/=]\s*(\d[\d,]*)(?!\d)', str(line or ''))
     if mr_pair:
@@ -1818,6 +1831,10 @@ def _walk_report(body, hint=None):
             hdr = False
         if sec_m:
             section = sec_m.group(1).lower()
+        elif section is None and any(f in PRS_ONLY_FIELDS for f, _ in fields):
+            # An unheaded station block with PRS-exclusive fields is PRS as a whole,
+            # including its TKT/PASS/NET/UPI lines before the next explicit section heading.
+            section = "prs"
         if lead:
             new = lead
         elif len(stns) == 1 and not fields:
@@ -1865,7 +1882,17 @@ def _parse_kv_fallback(body, hint=None):
     if re.search(r'\bOSOP\b', text, re.I) and not re.search(r'\b(UTS|PRS)\b', text, re.I):
         return None
     res = {"prs": {}, "uts": {}}
-    for L, cur, section, fields in _walk_report(text, hint):
+    records = list(_walk_report(text, hint))
+    # If an unheaded station block later reveals PRS-only fields before the next
+    # explicit section heading, its earlier generic TKT/PASS/NET/UPI lines belong
+    # to that same PRS block, not to an implicit UTS block.
+    implicit_prs_stations = {
+        cur for _line, cur, section, fields in records
+        if cur and section == "prs" and any(f in PRS_ONLY_FIELDS for f, _ in fields)
+    }
+    for L, cur, section, fields in records:
+        if section is None and cur in implicit_prs_stations:
+            section = "prs"
         if not fields or not cur or section == "pms":
             continue
         for fld, num in fields:
@@ -3628,3 +3655,4 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=port)
 
 # ===== END OF app.py (3532 lines) — agar ye line nahi dikhti to file adhoori copy hui hai =====
+
