@@ -728,36 +728,40 @@ def save_to_sheet(sheet, records):
 # =====================================================================
 def get_sheet_context():
     """Read the EQ worksheet for AI context using the shared service-account client."""
+    log_event("EQ_SUMMARY_REQUESTED", worksheet="EQ")
     try:
+        log_event("GOOGLE_AUTH_STARTED", operation="eq_context", worksheet="EQ")
         gc = init_sheets()
+        log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
         spreadsheet = gc.open_by_key(SHEET_ID)
+        log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
         eq_sheet = spreadsheet.worksheet("EQ")
+        log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
         all_data = eq_sheet.get_all_values()
+        log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
         if not all_data or len(all_data) < 4:
-            logger.warning("EQ worksheet opened but its expected header row (row 4) was not found.")
+            logger.warning("EQ worksheet opened but expected header row 4 was not found.")
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
-        summary = "EQ Sheet has {} records.\n".format(total)
-        if total:
+        log_event("DATA_PROCESSING_STARTED", worksheet="EQ", records=total)
+        summary = "EQ Sheet has {} records.\\n".format(total)
+        if total > 0:
             sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
-            summary += "Recent records:\n"
+            summary += "Recent records:\\n"
             for row in sample:
                 if len(row) > 7:
-                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
-                        row[1] if len(row) > 1 else "",
-                        row[5] if len(row) > 5 else "",
-                        row[7] if len(row) > 7 else "",
-                    )
-        logger.info("EQ worksheet read succeeded: %s data rows.", total)
+                    summary += "PNR: {}, Train: {}, DOJ: {}\\n".format(row[1] if len(row)>1 else "", row[5] if len(row)>5 else "", row[7] if len(row)>7 else "")
+        log_event("DATA_PROCESSING_SUCCESS", worksheet="EQ", records=total)
         return summary
     except Exception as exc:
-        logger.exception("EQ worksheet context read failed (error_type=%s).", type(exc).__name__)
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        logger.exception("EQ worksheet context read failed.")
         return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
 
 # =====================================================================
 # Chat with Gemini
 # =====================================================================
-def chat_with_gemini(user_message, chat_history):
+def _chat_with_gemini_impl(user_message, chat_history):
     try:
         model = init_gemini()
         context = get_sheet_context()
@@ -784,6 +788,26 @@ Previous conversation:
         return response.text
     except Exception as e:
         return f"⚠️ Error: Could not process your request. Please try again later. ({str(e)})"
+
+def chat_with_gemini(user_message, chat_history):
+    session_id = st.session_state.get("_runtime_session_id", "-")
+    with operation_context(session_id=session_id):
+        started = time.monotonic()
+        query = str(user_message or "")
+        is_summary = "eq summary" in query.lower()
+        log_event("USER_QUERY_RECEIVED", query_length=len(query), query_type="eq_summary" if is_summary else "general")
+        try:
+            log_event("GEMINI_REQUEST_STARTED", model="gemini-2.5-flash", query_type="eq_summary" if is_summary else "general")
+            response = _chat_with_gemini_impl(user_message, chat_history)
+            if str(response).startswith("⚠️ Error:"):
+                log_event("GEMINI_REQUEST_FAILED", logging.ERROR, duration_ms=round((time.monotonic()-started)*1000))
+            else:
+                log_event("GEMINI_RESPONSE_SUCCESS", duration_ms=round((time.monotonic()-started)*1000), model="gemini-2.5-flash")
+            return response
+        except Exception as exc:
+            log_event("GEMINI_REQUEST_FAILED", logging.ERROR, error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000))
+            logger.exception("Gemini request wrapper failed.")
+            return "⚠️ Error: Could not process your request. Please try again later."
 
 # =====================================================================
 # Weather Functions
