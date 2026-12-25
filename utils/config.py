@@ -21,9 +21,12 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or _read_streamlit_secret("GEMINI_A
 EXPECTED_GSPREAD_SERVICE_ACCOUNT = "bot-new@railwaybotnew.iam.gserviceaccount.com"
 
 
+GSPREAD_CREDENTIALS_SOURCE = "not_loaded"
+
 def _load_gspread_credentials():
     # Dedicated override avoids stale/duplicate GSPREAD_CREDENTIALS values
     # inherited from Render Environment Groups or older service settings.
+    global GSPREAD_CREDENTIALS_SOURCE
     raw = os.getenv("EQMS_GOOGLE_SERVICE_ACCOUNT_JSON")
     source = "EQMS_GOOGLE_SERVICE_ACCOUNT_JSON environment"
     if raw is None or raw == "":
@@ -32,6 +35,7 @@ def _load_gspread_credentials():
     if raw is None or raw == "":
         raw = _read_streamlit_secret("GSPREAD_CREDENTIALS")
         source = "Streamlit secrets"
+    GSPREAD_CREDENTIALS_SOURCE = source
     if not raw:
         log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="MissingCredentials", source=source)
         return None, "GSPREAD_CREDENTIALS is not configured in the environment or Streamlit secrets."
