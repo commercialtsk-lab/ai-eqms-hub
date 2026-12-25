@@ -1,0 +1,18 @@
+name: Python validation
+on:
+  push:
+    branches: [main, production/runtime-observability-repair]
+  pull_request:
+    branches: [main]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile all Python modules
+        run: python -m compileall -q app.py chat.py pages utils whatsapp-bot webhook.py
+      - name: Verify required source files
+        run: test -f app.py && test -f utils/runtime_logging.py && test -f utils/sheets.py && test -f requirements.txt
