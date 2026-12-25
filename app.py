@@ -10,6 +10,7 @@
 import os
 import logging
 import streamlit as st
+from utils.runtime_logging import log_event, operation_context, new_session_id, set_session_id, log_application_start_once
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -24,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
 from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
-from utils.sheets import init_sheets, get_service_account_credentials
+from utils.sheets import init_sheets, get_service_account_credentials, google_call_with_retry
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 from fpdf import FPDF
@@ -37,6 +38,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 logger = logging.getLogger(__name__)
+log_application_start_once()
 
 # =====================================================================
 # NTES Client (Indian Railways API)
@@ -194,8 +196,11 @@ STATION_MAP = {
 # =====================================================================
 @st.cache_resource
 def init_gemini():
+    log_event("GEMINI_CLIENT_INITIALIZATION_STARTED", model="gemini-2.5-flash")
     genai.configure(api_key=GEMINI_API_KEY)
-    return genai.GenerativeModel('gemini-2.5-flash')
+    model = genai.GenerativeModel('gemini-2.5-flash')
+    log_event("GEMINI_CLIENT_INITIALIZATION_SUCCESS", model="gemini-2.5-flash")
+    return model
 
 def init_drive():
     scopes = ['https://www.googleapis.com/auth/drive.file']
@@ -292,13 +297,13 @@ SHEET_CONFIG = {
     #       K=T/BERTHS, L=PURPOSE, M=ADDRESS, N=DIARY_NO, O=RECOMMENDATION, P=DESIGNATION, Q=PHONE,
     #       R=VIP_STATUS, S=WARRANT, T=PROC_DATE, U=APP_DATE, V=ZONE, W=PREFERENCE
     "EQ": {"start_row": 5, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
-    "DATA": {"start_row": 4, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
+    "DATA": {"start_row": 3, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
 
     # FINAL & DATA2: same layout — data rows start at row 6
     # Cols: A=T/N, B=CLASS, C=FROM, D=TO, E=BOARDING, F=T/BERTHS, G=PASS_NAME, H=PASS_PH, I=PURPOSE,
     #       J=ADDRESS, K=FROM_STN, L=TO_STN, M=DOJ, N=RECOMMENDATION ...
     "FINAL": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
-    "DATA2": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
+    "DATA2": {"start_row": 4, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
 
     "EMAIL_DATA": {"start_row": 2, "pnr_col": 6, "train_col": 8, "class_col": 12, "from_col": 9, "to_col": 10, "berth_col": 15, "doj_col": 11, "headings": EQ_HEADINGS},
     "NOTE": {"start_row": 2, "pnr_col": None, "train_col": 0, "class_col": None, "from_col": None, "to_col": None, "berth_col": None, "doj_col": None, "headings": []}
@@ -310,9 +315,21 @@ SHEET_CONFIG = {
 @st.cache_data(ttl=10, show_spinner=False)
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
+    log_event("CACHE_MISS", cache="sheet_data", worksheet=sheet_name)
+    stage = "authentication"
+    log_event("GOOGLE_AUTH_STARTED", operation="load_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
-    sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
-    all_data = sheet.get_all_values()
+    stage = "spreadsheet_open"
+    spreadsheet = google_call_with_retry("open_spreadsheet", lambda: gc.open_by_key(sheet_id))
+    log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
+    log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
+    sheet = google_call_with_retry("open_worksheet", lambda: spreadsheet.worksheet(sheet_name))
+    stage = "worksheet_read"
+    log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
+    all_data = google_call_with_retry("read_worksheet", sheet.get_all_values)
+    log_event("WORKSHEET_READ_SUCCESS", worksheet=sheet_name, row_count=len(all_data))
+    stage = "data_processing"
+    log_event("DATA_PROCESSING_STARTED", worksheet=sheet_name)
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
     if len(all_data) < start_row:
@@ -338,24 +355,27 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     ]
     dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
     dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    log_event("DATA_PROCESSING_SUCCESS", worksheet=sheet_name, records=len(dataframe), columns=len(unique_headers))
     return dataframe
 
 
 def load_sheet_data_cached(sheet_name, sheet_id):
     # Exceptions are caught outside the cached function so failed/empty reads are not cached.
     try:
+        log_event("CACHE_LOOKUP", cache="sheet_data", worksheet=sheet_name)
         fingerprint = "{}:{}".format(
             GSPREAD_CREDENTIALS.get("client_email", ""),
             GSPREAD_CREDENTIALS.get("private_key_id", ""),
         ) if GSPREAD_CREDENTIALS else "missing"
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
-        logger.exception(
-            "Google Sheets read failed (worksheet=%s, error_type=%s).",
-            sheet_name,
-            type(exc).__name__,
-        )
-        st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
+        message = str(exc).lower()
+        if "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+            log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        logger.exception("Google Sheets read failed for worksheet=%s.", sheet_name)
+        st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
 
 # =====================================================================
@@ -714,36 +734,52 @@ def save_to_sheet(sheet, records):
 # =====================================================================
 def get_sheet_context():
     """Read the EQ worksheet for AI context using the shared service-account client."""
+    log_event("SHEET_CONTEXT_REQUESTED", worksheet="EQ")
     try:
+        stage = "authentication"
+        log_event("GOOGLE_AUTH_STARTED", operation="eq_context", worksheet="EQ")
         gc = init_sheets()
-        spreadsheet = gc.open_by_key(SHEET_ID)
-        eq_sheet = spreadsheet.worksheet("EQ")
-        all_data = eq_sheet.get_all_values()
+        stage = "spreadsheet_open"
+        spreadsheet = google_call_with_retry("open_eq_spreadsheet", lambda: gc.open_by_key(SHEET_ID))
+        log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
+        log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
+        eq_sheet = google_call_with_retry("open_eq_worksheet", lambda: spreadsheet.worksheet("EQ"))
+        stage = "worksheet_read"
+        log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
+        all_data = google_call_with_retry("read_eq_worksheet", eq_sheet.get_all_values)
+        log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
         if not all_data or len(all_data) < 4:
-            logger.warning("EQ worksheet opened but its expected header row (row 4) was not found.")
+            logger.warning("EQ worksheet opened but expected header row 4 was not found.")
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
+        stage = "data_processing"
+        log_event("DATA_PROCESSING_STARTED", worksheet="EQ", records=total)
         summary = "EQ Sheet has {} records.\n".format(total)
-        if total:
+        if total > 0:
             sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
             summary += "Recent records:\n"
             for row in sample:
                 if len(row) > 7:
-                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
-                        row[1] if len(row) > 1 else "",
-                        row[5] if len(row) > 5 else "",
-                        row[7] if len(row) > 7 else "",
-                    )
-        logger.info("EQ worksheet read succeeded: %s data rows.", total)
+                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(row[1] if len(row)>1 else "", row[5] if len(row)>5 else "", row[7] if len(row)>7 else "")
+        log_event("DATA_PROCESSING_SUCCESS", worksheet="EQ", records=total)
         return summary
     except Exception as exc:
-        logger.exception("EQ worksheet context read failed (error_type=%s).", type(exc).__name__)
+        message = str(exc).lower()
+        if stage == "authentication" or "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+            log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "spreadsheet_open":
+            log_event("SPREADSHEET_OPEN_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "worksheet_read":
+            log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "data_processing":
+            log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        logger.exception("EQ worksheet context read failed.")
         return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
 
 # =====================================================================
 # Chat with Gemini
 # =====================================================================
-def chat_with_gemini(user_message, chat_history):
+def _chat_with_gemini_impl(user_message, chat_history):
     try:
         model = init_gemini()
         context = get_sheet_context()
@@ -769,7 +805,30 @@ Previous conversation:
         response = model.generate_content(system_prompt)
         return response.text
     except Exception as e:
-        return f"⚠️ Error: Could not process your request. Please try again later. ({str(e)})"
+        logger.exception("Gemini API request failed.")
+        return "⚠️ Error: Could not process your request. Please try again later."
+
+def chat_with_gemini(user_message, chat_history):
+    session_id = st.session_state.get("_runtime_session_id", "-")
+    with operation_context(session_id=session_id):
+        started = time.monotonic()
+        query = str(user_message or "")
+        is_summary = "eq summary" in query.lower()
+        log_event("USER_QUERY_RECEIVED", query_length=len(query), query_type="eq_summary" if is_summary else "general")
+        if is_summary:
+            log_event("EQ_SUMMARY_REQUESTED", worksheet="EQ")
+        try:
+            log_event("GEMINI_REQUEST_STARTED", model="gemini-2.5-flash", query_type="eq_summary" if is_summary else "general")
+            response = _chat_with_gemini_impl(user_message, chat_history)
+            if str(response).startswith("⚠️ Error:"):
+                log_event("GEMINI_REQUEST_FAILED", logging.ERROR, duration_ms=round((time.monotonic()-started)*1000))
+            else:
+                log_event("GEMINI_RESPONSE_SUCCESS", duration_ms=round((time.monotonic()-started)*1000), model="gemini-2.5-flash")
+            return response
+        except Exception as exc:
+            log_event("GEMINI_REQUEST_FAILED", logging.ERROR, error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000))
+            logger.exception("Gemini request wrapper failed.")
+            return "⚠️ Error: Could not process your request. Please try again later."
 
 # =====================================================================
 # Weather Functions
@@ -2711,6 +2770,13 @@ AQUARIUM_BG_HTML = """
 
 
 def main():
+    if "_runtime_session_id" not in st.session_state:
+        st.session_state["_runtime_session_id"] = new_session_id()
+        set_session_id(st.session_state["_runtime_session_id"])
+        log_event("SESSION_STARTED", session_kind="streamlit")
+        log_event("APP_OPENED", entrypoint="main")
+    else:
+        set_session_id(st.session_state["_runtime_session_id"])
     # Always update last_refresh to current time on page load so sync time matches live time
     st.session_state.last_refresh = time.time()
 
@@ -5914,4 +5980,9 @@ def main():
 # Run the app
 # =====================================================================
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.exception("UNHANDLED_EXCEPTION")
+        log_event("UNHANDLED_EXCEPTION", logging.ERROR, component="main")
+        raise

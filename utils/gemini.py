@@ -4,6 +4,7 @@ import json
 import re
 import base64
 from utils.config import GEMINI_API_KEY
+from utils.runtime_logging import log_event, operation_context
 from utils.sheets import SHEET_ID, init_sheets
 
 def gemini_universal_parser(input_data, input_type, mime_type, progress_callback=None):
@@ -105,7 +106,7 @@ CRITICAL: Return ONLY the JSON array.
     except Exception as e:
         return {'error': f'Parser Error: {e}'}
 
-def chat_with_gemini(user_message, chat_history):
+def _chat_with_gemini_impl(user_message, chat_history):
     try:
         import google.generativeai as genai
         genai.configure(api_key=GEMINI_API_KEY)
@@ -132,13 +133,37 @@ Previous conversation:
         response = model.generate_content(system_prompt)
         return response.text
     except Exception as e:
-        return f"⚠️ Error: Could not process your request. ({str(e)})"
+        import logging
+        logging.getLogger(__name__).exception("Utility Gemini request failed.")
+        return "⚠️ Error: Could not process your request. Please try again later."
+
+def chat_with_gemini(user_message, chat_history):
+    with operation_context():
+        started = __import__('time').monotonic()
+        log_event("USER_QUERY_RECEIVED", query_length=len(str(user_message or "")), query_type="utility_chat")
+        log_event("GEMINI_REQUEST_STARTED", model="gemini-2.5-flash", integration="utils.gemini")
+        try:
+            result = _chat_with_gemini_impl(user_message, chat_history)
+            if str(result).startswith("⚠️ Error:"):
+                log_event("GEMINI_REQUEST_FAILED", 40, integration="utils.gemini", duration_ms=round((__import__('time').monotonic()-started)*1000))
+            else:
+                log_event("GEMINI_RESPONSE_SUCCESS", integration="utils.gemini", duration_ms=round((__import__('time').monotonic()-started)*1000))
+            return result
+        except Exception as exc:
+            log_event("GEMINI_REQUEST_FAILED", 40, integration="utils.gemini", error_type=type(exc).__name__)
+            raise
 
 def get_sheet_context():
     try:
+        log_event("GOOGLE_AUTH_STARTED", operation="utility_eq_context", worksheet="EQ")
         gc = init_sheets()
-        eq_sheet = gc.open_by_key(SHEET_ID).worksheet("EQ")
+        spreadsheet = gc.open_by_key(SHEET_ID)
+        log_event("GOOGLE_AUTH_SUCCESS", operation="utility_eq_context", worksheet="EQ")
+        log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
+        eq_sheet = spreadsheet.worksheet("EQ")
+        log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
         all_data = eq_sheet.get_all_values()
+        log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
         total = max(0, len(all_data) - 4)
         summary = f"EQ Sheet has {total} records.\n"
         if total > 0:
@@ -148,5 +173,8 @@ def get_sheet_context():
                 if len(row) > 7:
                     summary += f"PNR: {row[1] if len(row)>1 else ''}, Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\n"
         return summary
-    except Exception:
+    except Exception as exc:
+        log_event("WORKSHEET_READ_FAILED", 40, worksheet="EQ", error_type=type(exc).__name__)
+        import logging
+        logging.getLogger(__name__).exception("Utility EQ worksheet context read failed.")
         return "Sheet data temporarily unavailable."
