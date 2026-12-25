@@ -27,7 +27,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
+from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
 from utils.sheets import init_sheets, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -85,7 +85,7 @@ def format_datetime(dt=None):
 # =====================================================================
 # Secrets & Configuration
 # =====================================================================
-WEATHER_API_KEY = st.secrets.get("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
+WEATHER_API_KEY = os.getenv("WEATHER_API_KEY") or _read_streamlit_secret("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
 TRAIN_GIF_URL = "https://upload.wikimedia.org/wikipedia/commons/2/2f/Steam_locomotive_work.gif"
 
 if not GEMINI_API_KEY:
@@ -1408,7 +1408,7 @@ def format_schedule_result(data, start=0, chunk=20):
 # Passport Photo Functions
 # =====================================================================
 def remove_background(image_data):
-    key = str(st.secrets.get("REMOVE_BG_API_KEY", "")).strip()
+    key = str(os.getenv("REMOVE_BG_API_KEY") or _read_streamlit_secret("REMOVE_BG_API_KEY", "")).strip()
     if not key: key = str(os.environ.get("REMOVE_BG_API_KEY", "")).strip()
     if not key and "remove_bg_key" in st.session_state: key = str(st.session_state.remove_bg_key).strip()
     if not key: return None
@@ -2741,6 +2741,7 @@ def main():
         st.session_state.runtime_session_id = session_id
         set_session_context(session_id)
         log_event("SESSION_STARTED", logging.INFO, logger=logger)
+        log_event("APP_OPENED", logging.INFO, logger=logger)
     else:
         set_session_context(session_id)
     # Always update last_refresh to current time on page load so sync time matches live time
