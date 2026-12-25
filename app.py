@@ -28,7 +28,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
+from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, GSPREAD_CREDENTIALS_SOURCE, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
 from utils.sheets import init_sheets, read_worksheet, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -364,7 +364,7 @@ def load_sheet_data_cached(sheet_name, sheet_id):
         key_match = "MATCH" if loaded_key_id == expected_key_id else "MISMATCH"
         print("EQMS_APP_SHEETS_DIAGNOSTIC [{}]: {}: {}; email={}; key_id={}; expected_key_id_match={}".format(sheet_name, error_type, error_text, loaded_email, loaded_key_id, key_match), flush=True)
         log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name, error_type=error_type, service_account=loaded_email, private_key_id=loaded_key_id, expected_key_id_match=key_match, exc_info=True)
-        st.error("Google Sheets diagnostic — {} worksheet — {}: {} | Loaded account: {} | Loaded key ID: {} | Verified local key ID match: {}".format(sheet_name, error_type, error_text, loaded_email, loaded_key_id, key_match))
+        st.error("Google Sheets diagnostic — {} worksheet — {}: {} | Credential source: {} | Loaded account: {} | Loaded key ID: {} | Verified local key ID match: {}".format(sheet_name, error_type, error_text, GSPREAD_CREDENTIALS_SOURCE, loaded_email, loaded_key_id, key_match))
         return pd.DataFrame()
 
 # =====================================================================
