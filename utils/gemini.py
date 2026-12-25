@@ -178,11 +178,11 @@ def get_sheet_context():
         total = max(0, len(all_data) - 4)
         if len(all_data) < 4:
             return "EQ sheet is connected, but no data rows are currently available."
-        summary = f"EQ Sheet has {total} records.\\n"
+        summary = f"EQ Sheet has {total} records.\n"
         for row in (all_data[-5:] if len(all_data) > 5 else all_data[4:]):
             if len(row) > 7:
                 # Do not log or otherwise expose passenger identifiers in application logs.
-                summary += f"Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\\n"
+                summary += f"Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\n"
         return summary
     except Exception as exc:
         log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet="EQ",
