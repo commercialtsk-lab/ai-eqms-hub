@@ -33,8 +33,11 @@ def _load_gspread_credentials():
         raw = os.getenv("GSPREAD_CREDENTIALS")
         source = "GSPREAD_CREDENTIALS environment"
     if raw is None or raw == "":
+        raw = _read_streamlit_secret("EQMS_GOOGLE_SERVICE_ACCOUNT_JSON")
+        source = "EQMS_GOOGLE_SERVICE_ACCOUNT_JSON Streamlit secrets"
+    if raw is None or raw == "":
         raw = _read_streamlit_secret("GSPREAD_CREDENTIALS")
-        source = "Streamlit secrets"
+        source = "GSPREAD_CREDENTIALS Streamlit secrets"
     GSPREAD_CREDENTIALS_SOURCE = source
     if not raw:
         log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="MissingCredentials", source=source)
