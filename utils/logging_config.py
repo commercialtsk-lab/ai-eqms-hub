@@ -80,11 +80,11 @@ def end_request():
     _request_id.set("-")
 
 
-def log_event(event, level=logging.INFO, logger=None, **fields):
+def log_event(event, level=logging.INFO, logger=None, exc_info=None, **fields):
     configure_logging()
     target = logger or logging.getLogger("eqms.runtime")
     safe = {k: v for k, v in fields.items() if v is not None}
-    target.log(level, event, extra={
+    target.log(level, event, exc_info=exc_info, extra={
         "event": event,
         "session_id": _session_id.get(),
         "request_id": _request_id.get(),
