@@ -7,7 +7,7 @@ import json
 import re
 import base64
 from utils.config import GEMINI_API_KEY
-from utils.sheets import SHEET_ID, init_sheets
+from utils.sheets import SHEET_ID, read_worksheet
 from utils.logging_config import log_event, start_request, end_request
 
 logger = logging.getLogger(__name__)
@@ -165,16 +165,7 @@ Previous conversation:
 def get_sheet_context():
     started = time.monotonic()
     try:
-        log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
-        gc = init_sheets()
-        spreadsheet = gc.open_by_key(SHEET_ID)
-        log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
-        eq_sheet = spreadsheet.worksheet("EQ")
-        log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet="EQ")
-        all_data = eq_sheet.get_all_values()
-        log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", row_count=len(all_data),
-                  column_count=max((len(row) for row in all_data), default=0),
-                  duration_ms=round((time.monotonic()-started)*1000, 2))
+        all_data = read_worksheet("EQ", SHEET_ID)
         total = max(0, len(all_data) - 4)
         if len(all_data) < 4:
             return "EQ sheet is connected, but no data rows are currently available."
