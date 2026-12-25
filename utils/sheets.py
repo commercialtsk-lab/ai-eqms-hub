@@ -1,8 +1,10 @@
 """Shared, validated Google Sheets authentication and data access."""
 import logging
+import time
 
 import gspread
 import pandas as pd
+import requests
 import streamlit as st
 from utils.runtime_logging import log_event
 from google.oauth2.service_account import Credentials
@@ -26,6 +28,26 @@ SHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+
+
+def google_call_with_retry(operation, callback, attempts=3):
+    """Retry only transient transport, quota and server failures."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return callback()
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            transient = (
+                status == 429
+                or (isinstance(status, int) and status >= 500)
+                or isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError))
+            )
+            if not transient or attempt >= attempts:
+                raise
+            delay = min(2 ** (attempt - 1), 4)
+            log_event("GOOGLE_API_RETRY", logging.WARNING, operation=operation, attempt=attempt, status_code=status, delay_seconds=delay)
+            time.sleep(delay)
 
 
 def _credential_fingerprint():
@@ -84,12 +106,12 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
     log_event("CACHE_MISS", cache="utility_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
-    spreadsheet = gc.open_by_key(sheet_id)
+    spreadsheet = google_call_with_retry("open_spreadsheet", lambda: gc.open_by_key(sheet_id))
     log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
     log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
-    worksheet = spreadsheet.worksheet(sheet_name)
+    worksheet = google_call_with_retry("open_worksheet", lambda: spreadsheet.worksheet(sheet_name))
     log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
-    all_data = worksheet.get_all_values()
+    all_data = google_call_with_retry("read_worksheet", worksheet.get_all_values)
     log_event("WORKSHEET_READ_SUCCESS", worksheet=sheet_name, row_count=len(all_data))
     log_event("DATA_PROCESSING_STARTED", worksheet=sheet_name)
 
