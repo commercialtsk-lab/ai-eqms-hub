@@ -14,6 +14,7 @@ import streamlit as st
 from utils.logging_config import configure_logging, log_event, set_session_context, start_request, end_request
 
 configure_logging()
+print("EQMS_PROBE: APP_MODULE_IMPORTED", flush=True)
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -734,6 +735,7 @@ def save_to_sheet(sheet, records):
 # Get Sheet Context for Chat
 # =====================================================================
 def get_sheet_context():
+    print("EQMS_PROBE: GET_SHEET_CONTEXT_ENTERED", flush=True)
     started = time.monotonic()
     try:
         log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet="EQ")
@@ -759,6 +761,7 @@ def get_sheet_context():
 # Chat with Gemini
 # =====================================================================
 def chat_with_gemini(user_message, chat_history):
+    print("EQMS_PROBE: CHAT_FUNCTION_ENTERED", flush=True)
     request_id = start_request()
     started = time.monotonic()
     query = str(user_message or "")
@@ -5041,6 +5044,7 @@ def main():
         st.subheader("💬 Chat with TSKEQ Bot")
         st.caption("Ask about EQ data, trains, quota, PNR or anything else.")
         if prompt := st.chat_input("Type your question...", key="chat_input"):
+            print("EQMS_PROBE: CHAT_INPUT_SUBMITTED", flush=True)
             st.session_state.messages.append({"role": "user", "content": prompt})
             with st.chat_message("user"): st.markdown(prompt)
             with st.chat_message("assistant"):
@@ -5077,6 +5081,7 @@ def main():
         for i, suggestion in enumerate(st.session_state.chat_suggestions):
             with sugg_cols[i % 3]:
                 if st.button(suggestion, key=f"sugg_{i}", use_container_width=True):
+                    print("EQMS_PROBE: QUICK_QUESTION_CLICKED", flush=True)
                     st.session_state.messages.append({"role": "user", "content": suggestion})
                     with st.spinner("Thinking..."):
                         response = chat_with_gemini(suggestion, st.session_state.messages)
