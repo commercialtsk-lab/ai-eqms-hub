@@ -22,8 +22,13 @@ EXPECTED_GSPREAD_SERVICE_ACCOUNT = "bot-new@railwaybotnew.iam.gserviceaccount.co
 
 
 def _load_gspread_credentials():
-    raw = os.getenv("GSPREAD_CREDENTIALS")
-    source = "environment"
+    # Dedicated override avoids stale/duplicate GSPREAD_CREDENTIALS values
+    # inherited from Render Environment Groups or older service settings.
+    raw = os.getenv("EQMS_GOOGLE_SERVICE_ACCOUNT_JSON")
+    source = "EQMS_GOOGLE_SERVICE_ACCOUNT_JSON environment"
+    if raw is None or raw == "":
+        raw = os.getenv("GSPREAD_CREDENTIALS")
+        source = "GSPREAD_CREDENTIALS environment"
     if raw is None or raw == "":
         raw = _read_streamlit_secret("GSPREAD_CREDENTIALS")
         source = "Streamlit secrets"
