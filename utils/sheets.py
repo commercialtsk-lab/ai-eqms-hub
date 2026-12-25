@@ -66,7 +66,7 @@ def _cached_sheets_client(credential_fingerprint):
     try:
         credentials = get_service_account_credentials(SHEETS_SCOPES)
         client = gspread.authorize(credentials)
-        log_event("GOOGLE_AUTH_SUCCESS", operation="create_gspread_client", identity=GSPREAD_CREDENTIALS.get("client_email", "unknown"))
+        log_event("GOOGLE_CLIENT_CREATED", operation="create_gspread_client", identity=GSPREAD_CREDENTIALS.get("client_email", "unknown"))
         return client
     except Exception as exc:
         log_event("GOOGLE_AUTH_FAILED", logging.ERROR, operation="create_gspread_client", error_type=type(exc).__name__)
@@ -85,6 +85,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     log_event("CACHE_MISS", cache="utility_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
     spreadsheet = gc.open_by_key(sheet_id)
+    log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
     log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
     worksheet = spreadsheet.worksheet(sheet_name)
     log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
