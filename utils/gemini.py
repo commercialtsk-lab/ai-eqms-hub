@@ -4,6 +4,7 @@ import json
 import re
 import base64
 from utils.config import GEMINI_API_KEY
+from utils.runtime_logging import log_event, operation_context
 from utils.sheets import SHEET_ID, init_sheets
 
 def gemini_universal_parser(input_data, input_type, mime_type, progress_callback=None):
@@ -105,7 +106,7 @@ CRITICAL: Return ONLY the JSON array.
     except Exception as e:
         return {'error': f'Parser Error: {e}'}
 
-def chat_with_gemini(user_message, chat_history):
+def _chat_with_gemini_impl(user_message, chat_history):
     try:
         import google.generativeai as genai
         genai.configure(api_key=GEMINI_API_KEY)
@@ -133,6 +134,22 @@ Previous conversation:
         return response.text
     except Exception as e:
         return f"⚠️ Error: Could not process your request. ({str(e)})"
+
+def chat_with_gemini(user_message, chat_history):
+    with operation_context():
+        started = __import__('time').monotonic()
+        log_event("USER_QUERY_RECEIVED", query_length=len(str(user_message or "")), query_type="utility_chat")
+        log_event("GEMINI_REQUEST_STARTED", model="gemini-2.5-flash", integration="utils.gemini")
+        try:
+            result = _chat_with_gemini_impl(user_message, chat_history)
+            if str(result).startswith("⚠️ Error:"):
+                log_event("GEMINI_REQUEST_FAILED", 40, integration="utils.gemini", duration_ms=round((__import__('time').monotonic()-started)*1000))
+            else:
+                log_event("GEMINI_RESPONSE_SUCCESS", integration="utils.gemini", duration_ms=round((__import__('time').monotonic()-started)*1000))
+            return result
+        except Exception as exc:
+            log_event("GEMINI_REQUEST_FAILED", 40, integration="utils.gemini", error_type=type(exc).__name__)
+            raise
 
 def get_sheet_context():
     try:
