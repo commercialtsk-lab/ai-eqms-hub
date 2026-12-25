@@ -1,16 +1,14 @@
-"""Shared, validated Google Sheets authentication and data access."""
+"""Shared Google Sheets client and resilient worksheet reads."""
 import logging
+import time
 
 import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
 
-from utils.config import (
-    GSPREAD_CREDENTIALS,
-    GSPREAD_CREDENTIALS_ERROR,
-    SHEET_ID,
-)
+from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID
+from utils.logging_config import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +18,6 @@ SHEET_CONFIG = {
     "FINAL": {"start_row": 6, "pnr_col": 7, "train_col": 1, "doj_col": 12},
     "DATA2": {"start_row": 4, "pnr_col": 7, "train_col": 1, "doj_col": 12},
 }
-
 SHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
@@ -28,94 +25,102 @@ SHEETS_SCOPES = [
 
 
 def _credential_fingerprint():
-    """Non-secret cache key; key rotation creates a fresh authorized client."""
     if GSPREAD_CREDENTIALS:
-        return "{}:{}".format(
-            GSPREAD_CREDENTIALS.get("client_email", ""),
-            GSPREAD_CREDENTIALS.get("private_key_id", ""),
-        )
+        return "{}:{}".format(GSPREAD_CREDENTIALS.get("client_email", ""), GSPREAD_CREDENTIALS.get("private_key_id", ""))
     return "missing"
 
 
 def get_service_account_credentials(scopes=None):
-    """Create short-lived google-auth credentials from validated service-account data."""
     if GSPREAD_CREDENTIALS_ERROR:
         raise ValueError(GSPREAD_CREDENTIALS_ERROR)
     if not GSPREAD_CREDENTIALS:
         raise RuntimeError("Google Sheets service-account credentials are not configured.")
-
-    try:
-        return Credentials.from_service_account_info(
-            dict(GSPREAD_CREDENTIALS),
-            scopes=scopes or SHEETS_SCOPES,
-        )
-    except Exception as exc:
-        logger.error("Google service-account credential construction failed (%s).", type(exc).__name__)
-        raise
+    return Credentials.from_service_account_info(dict(GSPREAD_CREDENTIALS), scopes=scopes or SHEETS_SCOPES)
 
 
 @st.cache_resource(show_spinner=False)
 def _cached_sheets_client(credential_fingerprint):
-    # The fingerprint invalidates this resource cache when the service-account key changes.
     del credential_fingerprint
-    credentials = get_service_account_credentials(SHEETS_SCOPES)
-    client = gspread.authorize(credentials)
-    logger.info(
-        "Google Sheets client authorized for service account %s.",
-        GSPREAD_CREDENTIALS.get("client_email", "unknown"),
-    )
-    return client
+    log_event("GOOGLE_AUTH_STARTED", logging.INFO, logger=logger)
+    try:
+        client = gspread.authorize(get_service_account_credentials(SHEETS_SCOPES))
+        log_event("GOOGLE_AUTH_SUCCESS", logging.INFO, logger=logger, service_account=GSPREAD_CREDENTIALS.get("client_email"))
+        return client
+    except Exception as exc:
+        log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type=type(exc).__name__, exc_info=True)
+        raise
 
 
-def init_sheets():
-    """Return the shared gspread client, keyed by the active credential version."""
+def init_sheets(force_refresh=False):
+    if force_refresh:
+        _cached_sheets_client.clear()
     return _cached_sheets_client(_credential_fingerprint())
+
+
+def _read_worksheet(sheet_name, sheet_id, retry=True):
+    started = time.monotonic()
+    log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
+    try:
+        gc = init_sheets()
+        spreadsheet = gc.open_by_key(sheet_id)
+        log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
+        worksheet = spreadsheet.worksheet(sheet_name)
+        log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
+        values = worksheet.get_all_values()
+        log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name,
+                  row_count=len(values), column_count=max((len(row) for row in values), default=0),
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
+        return values
+    except Exception as exc:
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name,
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        message = str(exc).lower()
+        transient = any(token in message for token in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection reset", "temporarily unavailable"))
+        if retry and transient:
+            log_event("GOOGLE_SHEETS_RETRY", logging.WARNING, logger=logger, worksheet=sheet_name)
+            time.sleep(1.0)
+            init_sheets(force_refresh=True)
+            return _read_worksheet(sheet_name, sheet_id, retry=False)
+        raise
 
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
-    gc = init_sheets()
-    worksheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
-    all_data = worksheet.get_all_values()
-
-    config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
-    start_row = config["start_row"]
-    if len(all_data) < start_row:
-        return pd.DataFrame()
-
-    headers_raw = all_data[start_row - 2] if start_row > 1 else (all_data[0] if all_data else [])
-    data_rows = all_data[start_row - 1:] if start_row <= len(all_data) else []
-    if not data_rows:
-        return pd.DataFrame()
-
-    seen = {}
-    unique_headers = []
-    for header in headers_raw:
-        header_text = str(header).strip() or "Unnamed"
-        if header_text in seen:
-            seen[header_text] += 1
-            unique_headers.append("{}_{}".format(header_text, seen[header_text]))
-        else:
-            seen[header_text] = 0
-            unique_headers.append(header_text)
-
-    max_cols = len(unique_headers)
-    padded_rows = [(list(row) + [""] * max(0, max_cols - len(row)))[:max_cols] for row in data_rows]
-    dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
-    dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
-    return dataframe
+    started = time.monotonic()
+    log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
+    values = _read_worksheet(sheet_name, sheet_id)
+    start_row = SHEET_CONFIG.get(sheet_name, {"start_row": 1})["start_row"]
+    if not values or len(values) < start_row:
+        result = pd.DataFrame()
+    else:
+        headers = values[start_row - 2] if start_row > 1 else values[0]
+        data_rows = values[start_row - 1:]
+        seen, unique_headers = {}, []
+        for header in headers:
+            name = str(header).strip() or "Unnamed"
+            if name in seen:
+                seen[name] += 1
+                name = "{}_{}".format(name, seen[name])
+            else:
+                seen[name] = 0
+            unique_headers.append(name)
+        width = len(unique_headers)
+        rows = [(list(row) + [""] * max(0, width-len(row)))[:width] for row in data_rows]
+        result = pd.DataFrame(rows, columns=unique_headers)
+        result["_sheet_row"] = list(range(start_row, start_row + len(result)))
+    log_event("DATA_PROCESSING_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name,
+              row_count=len(result), duration_ms=round((time.monotonic()-started)*1000, 2))
+    return result
 
 
 def load_sheet_data_cached(sheet_name, sheet_id=SHEET_ID):
-    """Load data; failed API calls are logged and are not cached as empty results."""
+    fingerprint = _credential_fingerprint()
+    log_event("CACHE_LOOKUP", logging.INFO, logger=logger, worksheet=sheet_name, cache="streamlit_ttl_10s")
     try:
-        return _load_sheet_data_cached(sheet_name, sheet_id, _credential_fingerprint())
+        return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
-        logger.exception(
-            "Google Sheets read failed (worksheet=%s, error_type=%s).",
-            sheet_name,
-            type(exc).__name__,
-        )
-        st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name,
+                  error_type=type(exc).__name__, exc_info=True)
+        st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
