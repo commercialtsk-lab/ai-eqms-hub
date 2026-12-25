@@ -13,7 +13,9 @@ from utils.logging_config import log_event, start_request, end_request
 logger = logging.getLogger(__name__)
 
 def gemini_universal_parser(input_data, input_type, mime_type, progress_callback=None):
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}'
+    url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+    started = time.monotonic()
+    log_event("GEMINI_REQUEST_STARTED", logging.INFO, logger=logger, model="gemini-2.5-flash", operation="document_parser")
     system_prompt = """You are TSKEQ Bot's AI extraction engine. You are an EXPERT at reading messy, handwritten, torn, or low-quality railway forms.
 
 === FIELDS TO EXTRACT (21 fields) ===
@@ -76,9 +78,10 @@ CRITICAL: Return ONLY the JSON array.
     }
     
     try:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
         response = requests.post(url, json=payload, headers=headers, timeout=120)
         if response.status_code != 200:
+            log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash", operation="document_parser", status_code=response.status_code, duration_ms=round((time.monotonic()-started)*1000, 2))
             return {'error': f'Gemini API Error: {response.status_code}'}
         data = response.json()
         if not data.get('candidates') or not data['candidates'][0].get('content', {}).get('parts'):
@@ -107,9 +110,11 @@ CRITICAL: Return ONLY the JSON array.
             records = [records]
         if progress_callback:
             progress_callback(100, "Complete!")
+        log_event("GEMINI_RESPONSE_SUCCESS", logging.INFO, logger=logger, model="gemini-2.5-flash", operation="document_parser", duration_ms=round((time.monotonic()-started)*1000, 2))
         return {'records': records, 'count': len(records)}
     except Exception as e:
-        return {'error': f'Parser Error: {e}'}
+        log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash", operation="document_parser", error_type=type(e).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return {'error': f'Parser Error: {type(e).__name__}'}
 
 def chat_with_gemini(user_message, chat_history):
     request_id = start_request()
