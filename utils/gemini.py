@@ -153,9 +153,15 @@ def chat_with_gemini(user_message, chat_history):
 
 def get_sheet_context():
     try:
+        log_event("GOOGLE_AUTH_STARTED", operation="utility_eq_context", worksheet="EQ")
         gc = init_sheets()
-        eq_sheet = gc.open_by_key(SHEET_ID).worksheet("EQ")
+        spreadsheet = gc.open_by_key(SHEET_ID)
+        log_event("GOOGLE_AUTH_SUCCESS", operation="utility_eq_context", worksheet="EQ")
+        log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
+        eq_sheet = spreadsheet.worksheet("EQ")
+        log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
         all_data = eq_sheet.get_all_values()
+        log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
         total = max(0, len(all_data) - 4)
         summary = f"EQ Sheet has {total} records.\n"
         if total > 0:
@@ -165,5 +171,8 @@ def get_sheet_context():
                 if len(row) > 7:
                     summary += f"PNR: {row[1] if len(row)>1 else ''}, Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\n"
         return summary
-    except Exception:
+    except Exception as exc:
+        log_event("WORKSHEET_READ_FAILED", 40, worksheet="EQ", error_type=type(exc).__name__)
+        import logging
+        logging.getLogger(__name__).exception("Utility EQ worksheet context read failed.")
         return "Sheet data temporarily unavailable."
