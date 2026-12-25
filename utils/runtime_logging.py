@@ -6,7 +6,6 @@ import logging
 import re
 import sys
 import threading
-import traceback
 import uuid
 import atexit
 from contextlib import contextmanager
@@ -28,7 +27,7 @@ def _redact(value):
         return [_redact(v) for v in value]
     if isinstance(value, str):
         value = _SECRET_VALUE.sub("[REDACTED]", value)
-        return _PNR_VALUE.sub("******" + lambda m: m.group(0)[-2:], value) if False else _PNR_VALUE.sub("[MASKED_PNR]", value)
+        return _PNR_VALUE.sub("[MASKED_PNR]", value)
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return str(value)
