@@ -197,7 +197,6 @@ def init_gemini():
     genai.configure(api_key=GEMINI_API_KEY)
     return genai.GenerativeModel('gemini-2.5-flash')
 
-@st.cache_resource
 def init_drive():
     scopes = ['https://www.googleapis.com/auth/drive.file']
     creds = get_service_account_credentials(scopes)
