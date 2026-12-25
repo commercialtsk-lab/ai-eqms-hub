@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
 from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
-from utils.sheets import init_sheets, get_service_account_credentials
+from utils.sheets import init_sheets, read_worksheet, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 from fpdf import FPDF
@@ -315,14 +315,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
     started = time.monotonic()
     log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
-    log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
-    gc = init_sheets()
-    spreadsheet = gc.open_by_key(sheet_id)
-    log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
-    sheet = spreadsheet.worksheet(sheet_name)
-    log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
-    all_data = sheet.get_all_values()
-    log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, row_count=len(all_data), column_count=max((len(row) for row in all_data), default=0))
+    all_data = read_worksheet(sheet_name, sheet_id)
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
     if len(all_data) < start_row:
@@ -729,16 +722,7 @@ def save_to_sheet(sheet, records):
 def get_sheet_context():
     started = time.monotonic()
     try:
-        log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
-        gc = init_sheets()
-        spreadsheet = gc.open_by_key(SHEET_ID)
-        log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
-        eq_sheet = spreadsheet.worksheet("EQ")
-        log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet="EQ")
-        all_data = eq_sheet.get_all_values()
-        log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", row_count=len(all_data),
-                  column_count=max((len(row) for row in all_data), default=0),
-                  duration_ms=round((time.monotonic()-started)*1000, 2))
+        all_data = read_worksheet("EQ", SHEET_ID)
         if not all_data or len(all_data) < 4:
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
