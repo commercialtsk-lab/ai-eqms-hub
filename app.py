@@ -1,3 +1,4 @@
+# EQMS_DEPLOYMENT_REFRESH_2026_12_26
 
 # =====================================================================
 # AI EQMS Hub Pro - Complete Streamlit Application
