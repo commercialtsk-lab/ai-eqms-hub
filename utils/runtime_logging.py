@@ -38,7 +38,7 @@ class _JsonFormatter(logging.Formatter):
         payload = {
             "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds"),
             "severity": record.levelname,
-            "event": getattr(record, "event_name", record.getMessage()),
+            "event": _redact(getattr(record, "event_name", record.getMessage())),
             "logger": record.name,
             "correlation_id": getattr(record, "correlation_id", _correlation_id.get()),
             "session_id": getattr(record, "session_id", _session_id.get()),
@@ -80,6 +80,16 @@ def log_event(event, level=logging.INFO, **fields):
         "correlation_id": _correlation_id.get(),
         "session_id": _session_id.get(),
     })
+
+
+_application_start_logged = False
+
+
+def log_application_start_once():
+    global _application_start_logged
+    if not _application_start_logged:
+        _application_start_logged = True
+        log_event("APPLICATION_START", component="streamlit")
 
 
 def set_session_id(session_id):
