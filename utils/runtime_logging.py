@@ -117,6 +117,27 @@ def new_session_id():
     return str(uuid.uuid4())
 
 
+def _sys_excepthook(exc_type, exc_value, exc_traceback):
+    logging.getLogger("eqms.runtime").error(
+        "UNHANDLED_EXCEPTION",
+        exc_info=(exc_type, exc_value, exc_traceback),
+        extra={"event_name": "UNHANDLED_EXCEPTION"},
+    )
+
+
+def _thread_excepthook(args):
+    logging.getLogger("eqms.runtime").error(
+        "UNHANDLED_EXCEPTION",
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        extra={"event_name": "UNHANDLED_EXCEPTION", "event_fields": {"thread": args.thread.name if args.thread else "unknown"}},
+    )
+
+
+sys.excepthook = _sys_excepthook
+if hasattr(threading, "excepthook"):
+    threading.excepthook = _thread_excepthook
+
+
 def _shutdown():
     if _configured:
         log_event("APPLICATION_SHUTDOWN", logging.INFO)
