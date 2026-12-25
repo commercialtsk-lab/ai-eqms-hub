@@ -1,10 +1,43 @@
-import streamlit as st
 
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY")
-GSPREAD_CREDENTIALS = st.secrets.get("GSPREAD_CREDENTIALS")
+import streamlit as st
+import os
+import json
+
+# ============================================================
+# ENVIRONMENT CONFIGURATION
+# ============================================================
+
+GEMINI_API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or st.secrets.get("GEMINI_API_KEY")
+)
+
+# Google Service Account Credentials
+_credentials_raw = os.getenv("GSPREAD_CREDENTIALS")
+
+if _credentials_raw:
+    try:
+        GSPREAD_CREDENTIALS = json.loads(_credentials_raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"GSPREAD_CREDENTIALS contains invalid JSON: {e}"
+        )
+else:
+    GSPREAD_CREDENTIALS = st.secrets.get("GSPREAD_CREDENTIALS")
+
+if not GSPREAD_CREDENTIALS:
+    raise ValueError("Google Sheets credentials are missing.")
+
+# ============================================================
+# GOOGLE SHEET CONFIGURATION
+# ============================================================
 
 SHEET_ID = "1QcS3ZF3YYxSEykG0KiOUuXbTdBh0DMHdMgoqa9t8yrI"
 DRIVE_FOLDER_ID = "1H1gf8WqfoTYFT_pU9WfIDLrHg-NpuUSI"
+
+# ============================================================
+# STATION MAPPING
+# ============================================================
 
 STATION_MAP = {
     'NTSK': 'New Tinsukia', 'GHY': 'Guwahati', 'NDLS': 'New Delhi', 'HWH': 'Howrah',
