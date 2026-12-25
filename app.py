@@ -28,7 +28,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, GSPREAD_CREDENTIALS_SOURCE, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
+from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
 from utils.sheets import init_sheets, read_worksheet, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
