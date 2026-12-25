@@ -64,6 +64,19 @@ def _read_worksheet(sheet_name, sheet_id, retry=True):
         gc = init_sheets()
         spreadsheet = gc.open_by_key(sheet_id)
         log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
+    except Exception as exc:
+        log_event("SPREADSHEET_OPEN_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name,
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        message = str(exc).lower()
+        transient = any(token in message for token in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection reset", "temporarily unavailable"))
+        if retry and transient:
+            log_event("GOOGLE_SHEETS_RETRY", logging.WARNING, logger=logger, worksheet=sheet_name)
+            time.sleep(1.0)
+            init_sheets(force_refresh=True)
+            return _read_worksheet(sheet_name, sheet_id, retry=False)
+        raise
+
+    try:
         worksheet = spreadsheet.worksheet(sheet_name)
         log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
         values = worksheet.get_all_values()
