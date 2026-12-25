@@ -10,6 +10,7 @@
 import os
 import logging
 import streamlit as st
+from utils.runtime_logging import log_event, operation_context, new_session_id, set_session_id
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -37,6 +38,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 logger = logging.getLogger(__name__)
+log_event("APPLICATION_START", component="streamlit", framework="streamlit")
 
 # =====================================================================
 # NTES Client (Indian Railways API)
@@ -194,8 +196,11 @@ STATION_MAP = {
 # =====================================================================
 @st.cache_resource
 def init_gemini():
+    log_event("GEMINI_CLIENT_INITIALIZATION_STARTED", model="gemini-2.5-flash")
     genai.configure(api_key=GEMINI_API_KEY)
-    return genai.GenerativeModel('gemini-2.5-flash')
+    model = genai.GenerativeModel('gemini-2.5-flash')
+    log_event("GEMINI_CLIENT_INITIALIZATION_SUCCESS", model="gemini-2.5-flash")
+    return model
 
 def init_drive():
     scopes = ['https://www.googleapis.com/auth/drive.file']
@@ -292,13 +297,13 @@ SHEET_CONFIG = {
     #       K=T/BERTHS, L=PURPOSE, M=ADDRESS, N=DIARY_NO, O=RECOMMENDATION, P=DESIGNATION, Q=PHONE,
     #       R=VIP_STATUS, S=WARRANT, T=PROC_DATE, U=APP_DATE, V=ZONE, W=PREFERENCE
     "EQ": {"start_row": 5, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
-    "DATA": {"start_row": 4, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
+    "DATA": {"start_row": 3, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
 
     # FINAL & DATA2: same layout — data rows start at row 6
     # Cols: A=T/N, B=CLASS, C=FROM, D=TO, E=BOARDING, F=T/BERTHS, G=PASS_NAME, H=PASS_PH, I=PURPOSE,
     #       J=ADDRESS, K=FROM_STN, L=TO_STN, M=DOJ, N=RECOMMENDATION ...
     "FINAL": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
-    "DATA2": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
+    "DATA2": {"start_row": 4, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
 
     "EMAIL_DATA": {"start_row": 2, "pnr_col": 6, "train_col": 8, "class_col": 12, "from_col": 9, "to_col": 10, "berth_col": 15, "doj_col": 11, "headings": EQ_HEADINGS},
     "NOTE": {"start_row": 2, "pnr_col": None, "train_col": 0, "class_col": None, "from_col": None, "to_col": None, "berth_col": None, "doj_col": None, "headings": []}
@@ -310,9 +315,17 @@ SHEET_CONFIG = {
 @st.cache_data(ttl=10, show_spinner=False)
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
+    log_event("CACHE_MISS", cache="sheet_data", worksheet=sheet_name)
+    log_event("GOOGLE_AUTH_STARTED", operation="load_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
-    sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
+    log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
+    spreadsheet = gc.open_by_key(sheet_id)
+    log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
+    sheet = spreadsheet.worksheet(sheet_name)
+    log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
     all_data = sheet.get_all_values()
+    log_event("WORKSHEET_READ_SUCCESS", worksheet=sheet_name, row_count=len(all_data))
+    log_event("DATA_PROCESSING_STARTED", worksheet=sheet_name)
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
     if len(all_data) < start_row:
@@ -338,6 +351,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     ]
     dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
     dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    log_event("DATA_PROCESSING_SUCCESS", worksheet=sheet_name, records=len(dataframe), columns=len(unique_headers))
     return dataframe
 
 
@@ -2711,6 +2725,13 @@ AQUARIUM_BG_HTML = """
 
 
 def main():
+    if "_runtime_session_id" not in st.session_state:
+        st.session_state["_runtime_session_id"] = new_session_id()
+        set_session_id(st.session_state["_runtime_session_id"])
+        log_event("SESSION_STARTED", session_kind="streamlit")
+        log_event("APP_OPENED", entrypoint="main")
+    else:
+        set_session_id(st.session_state["_runtime_session_id"])
     # Always update last_refresh to current time on page load so sync time matches live time
     st.session_state.last_refresh = time.time()
 
