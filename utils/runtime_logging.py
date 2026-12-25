@@ -26,6 +26,8 @@ def _redact(value):
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
     if isinstance(value, str):
+        value = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]", value, flags=re.S)
+        value = re.sub(r"(?i)([?&](?:key|token|access_token)=)[^&\\s]+", r"\\1[REDACTED]", value)
         value = _SECRET_VALUE.sub("[REDACTED]", value)
         return _PNR_VALUE.sub("[MASKED_PNR]", value)
     if isinstance(value, (int, float, bool)) or value is None:
