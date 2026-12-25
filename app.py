@@ -364,12 +364,13 @@ def load_sheet_data_cached(sheet_name, sheet_id):
         ) if GSPREAD_CREDENTIALS else "missing"
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
-        logger.exception(
-            "Google Sheets read failed (worksheet=%s, error_type=%s).",
-            sheet_name,
-            type(exc).__name__,
-        )
-        st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
+        message = str(exc).lower()
+        if "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+            log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        logger.exception("Google Sheets read failed for worksheet=%s.", sheet_name)
+        st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
 
 # =====================================================================
@@ -728,7 +729,7 @@ def save_to_sheet(sheet, records):
 # =====================================================================
 def get_sheet_context():
     """Read the EQ worksheet for AI context using the shared service-account client."""
-    log_event("EQ_SUMMARY_REQUESTED", worksheet="EQ")
+    log_event("SHEET_CONTEXT_REQUESTED", worksheet="EQ")
     try:
         log_event("GOOGLE_AUTH_STARTED", operation="eq_context", worksheet="EQ")
         gc = init_sheets()
@@ -787,7 +788,8 @@ Previous conversation:
         response = model.generate_content(system_prompt)
         return response.text
     except Exception as e:
-        return f"⚠️ Error: Could not process your request. Please try again later. ({str(e)})"
+        logger.exception("Gemini API request failed.")
+        return "⚠️ Error: Could not process your request. Please try again later."
 
 def chat_with_gemini(user_message, chat_history):
     session_id = st.session_state.get("_runtime_session_id", "-")
@@ -796,6 +798,8 @@ def chat_with_gemini(user_message, chat_history):
         query = str(user_message or "")
         is_summary = "eq summary" in query.lower()
         log_event("USER_QUERY_RECEIVED", query_length=len(query), query_type="eq_summary" if is_summary else "general")
+        if is_summary:
+            log_event("EQ_SUMMARY_REQUESTED", worksheet="EQ")
         try:
             log_event("GEMINI_REQUEST_STARTED", model="gemini-2.5-flash", query_type="eq_summary" if is_summary else "general")
             response = _chat_with_gemini_impl(user_message, chat_history)
