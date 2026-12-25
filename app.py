@@ -10,7 +10,7 @@
 import os
 import logging
 import streamlit as st
-from utils.runtime_logging import log_event, operation_context, new_session_id, set_session_id
+from utils.runtime_logging import log_event, operation_context, new_session_id, set_session_id, log_application_start_once
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -38,7 +38,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 logger = logging.getLogger(__name__)
-log_event("APPLICATION_START", component="streamlit", framework="streamlit")
+log_application_start_once()
 
 # =====================================================================
 # NTES Client (Indian Railways API)
@@ -744,13 +744,13 @@ def get_sheet_context():
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
         log_event("DATA_PROCESSING_STARTED", worksheet="EQ", records=total)
-        summary = "EQ Sheet has {} records.\\n".format(total)
+        summary = "EQ Sheet has {} records.\n".format(total)
         if total > 0:
             sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
-            summary += "Recent records:\\n"
+            summary += "Recent records:\n"
             for row in sample:
                 if len(row) > 7:
-                    summary += "PNR: {}, Train: {}, DOJ: {}\\n".format(row[1] if len(row)>1 else "", row[5] if len(row)>5 else "", row[7] if len(row)>7 else "")
+                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(row[1] if len(row)>1 else "", row[5] if len(row)>5 else "", row[7] if len(row)>7 else "")
         log_event("DATA_PROCESSING_SUCCESS", worksheet="EQ", records=total)
         return summary
     except Exception as exc:
