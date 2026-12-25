@@ -323,7 +323,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     spreadsheet = google_call_with_retry("open_spreadsheet", lambda: gc.open_by_key(sheet_id))
     log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
     log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
-    sheet = spreadsheet.worksheet(sheet_name)
+    sheet = google_call_with_retry("open_worksheet", lambda: spreadsheet.worksheet(sheet_name))
     stage = "worksheet_read"
     log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
     all_data = google_call_with_retry("read_worksheet", sheet.get_all_values)
@@ -362,6 +362,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
 def load_sheet_data_cached(sheet_name, sheet_id):
     # Exceptions are caught outside the cached function so failed/empty reads are not cached.
     try:
+        log_event("CACHE_LOOKUP", cache="sheet_data", worksheet=sheet_name)
         fingerprint = "{}:{}".format(
             GSPREAD_CREDENTIALS.get("client_email", ""),
             GSPREAD_CREDENTIALS.get("private_key_id", ""),
@@ -742,7 +743,7 @@ def get_sheet_context():
         spreadsheet = google_call_with_retry("open_eq_spreadsheet", lambda: gc.open_by_key(SHEET_ID))
         log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
         log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
-        eq_sheet = spreadsheet.worksheet("EQ")
+        eq_sheet = google_call_with_retry("open_eq_worksheet", lambda: spreadsheet.worksheet("EQ"))
         stage = "worksheet_read"
         log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
         all_data = google_call_with_retry("read_eq_worksheet", eq_sheet.get_all_values)
