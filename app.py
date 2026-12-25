@@ -5980,4 +5980,9 @@ def main():
 # Run the app
 # =====================================================================
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.exception("UNHANDLED_EXCEPTION")
+        log_event("UNHANDLED_EXCEPTION", logging.ERROR, component="main")
+        raise
