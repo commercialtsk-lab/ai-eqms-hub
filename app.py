@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
 from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
-from utils.sheets import init_sheets, get_service_account_credentials
+from utils.sheets import init_sheets, get_service_account_credentials, google_call_with_retry
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 from fpdf import FPDF
@@ -320,13 +320,13 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     log_event("GOOGLE_AUTH_STARTED", operation="load_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
     stage = "spreadsheet_open"
-    spreadsheet = gc.open_by_key(sheet_id)
+    spreadsheet = google_call_with_retry("open_spreadsheet", lambda: gc.open_by_key(sheet_id))
     log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
     log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
     sheet = spreadsheet.worksheet(sheet_name)
     stage = "worksheet_read"
     log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
-    all_data = sheet.get_all_values()
+    all_data = google_call_with_retry("read_worksheet", sheet.get_all_values)
     log_event("WORKSHEET_READ_SUCCESS", worksheet=sheet_name, row_count=len(all_data))
     stage = "data_processing"
     log_event("DATA_PROCESSING_STARTED", worksheet=sheet_name)
@@ -739,13 +739,13 @@ def get_sheet_context():
         log_event("GOOGLE_AUTH_STARTED", operation="eq_context", worksheet="EQ")
         gc = init_sheets()
         stage = "spreadsheet_open"
-        spreadsheet = gc.open_by_key(SHEET_ID)
+        spreadsheet = google_call_with_retry("open_eq_spreadsheet", lambda: gc.open_by_key(SHEET_ID))
         log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
         log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
         eq_sheet = spreadsheet.worksheet("EQ")
         stage = "worksheet_read"
         log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
-        all_data = eq_sheet.get_all_values()
+        all_data = google_call_with_retry("read_eq_worksheet", eq_sheet.get_all_values)
         log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
         if not all_data or len(all_data) < 4:
             logger.warning("EQ worksheet opened but expected header row 4 was not found.")
