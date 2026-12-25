@@ -79,7 +79,21 @@ CRITICAL: Return ONLY the JSON array.
     
     try:
         headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
-        response = requests.post(url, json=payload, headers=headers, timeout=120)
+        response = None
+        for attempt in range(2):
+            try:
+                response = requests.post(url, json=payload, headers=headers, timeout=120)
+            except requests.RequestException:
+                if attempt == 0:
+                    log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash", operation="document_parser")
+                    time.sleep(1.0)
+                    continue
+                raise
+            if response.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash", operation="document_parser", status_code=response.status_code)
+                time.sleep(1.0)
+                continue
+            break
         if response.status_code != 200:
             log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash", operation="document_parser", status_code=response.status_code, duration_ms=round((time.monotonic()-started)*1000, 2))
             return {'error': f'Gemini API Error: {response.status_code}'}
