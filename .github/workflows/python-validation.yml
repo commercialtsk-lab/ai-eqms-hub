@@ -14,5 +14,7 @@ jobs:
           python-version: '3.11'
       - name: Compile all Python modules
         run: python -m compileall -q app.py chat.py pages utils whatsapp-bot webhook.py
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
       - name: Verify required source files
         run: test -f app.py && test -f utils/runtime_logging.py && test -f utils/sheets.py && test -f requirements.txt
