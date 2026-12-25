@@ -1,4 +1,8 @@
 import streamlit as st
+import logging
+from utils.logging_config import log_event
+
+logger = logging.getLogger(__name__)
 import pandas as pd
 import math
 import time
@@ -132,6 +136,7 @@ def render_data_table(filtered_df, sheet_choice):
                         col_letter = col_index_to_letter(num_cols)
                         range_name = f"A{sheet_row_num}:{col_letter}{sheet_row_num}"
                         sheet.update(range_name, [row_data])
+                    log_event("SHEET_ROWS_UPDATED", logging.INFO, logger=logger, worksheet=sheet_choice, row_count=len(data_list))
                     st.toast("✅ Saved!", icon="💾")
                     log_activity(f"💾 Saved {len(data_list)} rows in {sheet_choice}")
                     st.cache_data.clear()
@@ -141,6 +146,7 @@ def render_data_table(filtered_df, sheet_choice):
                 else:
                     st.warning("Nothing to save")
             except Exception as e:
+                log_event("SHEET_UPDATE_FAILED", logging.ERROR, logger=logger, worksheet=sheet_choice, error_type=type(e).__name__, exc_info=True)
                 if "429" in str(e):
                     st.error("Write quota exceeded. Wait 1 minute.")
                 else:
@@ -158,6 +164,7 @@ def render_data_table(filtered_df, sheet_choice):
                 if len(all_data) >= start_row:
                     blank_row[0] = len(all_data) - start_row + 2
                 sheet.append_row(blank_row)
+                log_event("SHEET_ROW_ADDED", logging.INFO, logger=logger, worksheet=sheet_choice)
                 st.toast("✅ Row added", icon="➕")
                 log_activity(f"➕ Added row in {sheet_choice}")
                 st.cache_data.clear()
@@ -165,6 +172,7 @@ def render_data_table(filtered_df, sheet_choice):
                 time.sleep(0.3)
                 st.rerun()
             except Exception as e:
+                log_event("SHEET_ROW_ADD_FAILED", logging.ERROR, logger=logger, worksheet=sheet_choice, error_type=type(e).__name__, exc_info=True)
                 st.error(f"Add error: {e}")
     with a3:
         if selected_sheet_rows:
@@ -179,6 +187,7 @@ def render_data_table(filtered_df, sheet_choice):
                         sheet = gc.open_by_key(SHEET_ID).worksheet(sheet_choice)
                         for row_num in sorted(selected_sheet_rows, reverse=True):
                             sheet.delete_rows(row_num)
+                        log_event("SHEET_ROWS_DELETED", logging.INFO, logger=logger, worksheet=sheet_choice, row_count=len(selected_sheet_rows))
                         st.toast(f"✅ Deleted {len(selected_sheet_rows)}", icon="🗑️")
                         log_activity(f"🗑️ Deleted {len(selected_sheet_rows)} from {sheet_choice}")
                         st.session_state.delete_confirm = False
@@ -187,6 +196,7 @@ def render_data_table(filtered_df, sheet_choice):
                         time.sleep(0.3)
                         st.rerun()
                     except Exception as e:
+                        log_event("SHEET_ROW_DELETE_FAILED", logging.ERROR, logger=logger, worksheet=sheet_choice, error_type=type(e).__name__, exc_info=True)
                         st.error(f"Delete error: {e}")
         else:
             st.button("🗑️ Delete", disabled=True, use_container_width=True, key="delete_disabled_btn")

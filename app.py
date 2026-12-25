@@ -9,7 +9,11 @@
 
 import os
 import logging
+import uuid
 import streamlit as st
+from utils.logging_config import configure_logging, log_event, set_session_context, start_request, end_request
+
+configure_logging()
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -23,8 +27,8 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
-from utils.sheets import init_sheets, get_service_account_credentials
+from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID, _read_streamlit_secret
+from utils.sheets import init_sheets, read_worksheet, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 from fpdf import FPDF
@@ -81,8 +85,7 @@ def format_datetime(dt=None):
 # =====================================================================
 # Secrets & Configuration
 # =====================================================================
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY")
-WEATHER_API_KEY = st.secrets.get("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
+WEATHER_API_KEY = os.getenv("WEATHER_API_KEY") or _read_streamlit_secret("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
 TRAIN_GIF_URL = "https://upload.wikimedia.org/wikipedia/commons/2/2f/Steam_locomotive_work.gif"
 
 if not GEMINI_API_KEY:
@@ -287,18 +290,18 @@ EQ_HEADINGS = ['S/N', 'PNR', 'FROM', 'TO', 'BOARDING', 'T/N', 'CLASS', 'DOJ',
     'APPLICATION DATE', 'RAILWAY/ZONE/DIVISION', 'PREFERENCE']
 
 SHEET_CONFIG = {
-    # EQ & DATA: same layout — data rows start at row 5 (EQ) / row 4 (DATA)
+    # EQ & DATA share column layout; data starts at row 5 (EQ) / row 3 (DATA)
     # Cols: A=S/N, B=PNR, C=FROM, D=TO, E=BOARDING, F=T/N, G=CLASS, H=DOJ, I=PASS_NAME, J=PASS_PH,
     #       K=T/BERTHS, L=PURPOSE, M=ADDRESS, N=DIARY_NO, O=RECOMMENDATION, P=DESIGNATION, Q=PHONE,
     #       R=VIP_STATUS, S=WARRANT, T=PROC_DATE, U=APP_DATE, V=ZONE, W=PREFERENCE
     "EQ": {"start_row": 5, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
-    "DATA": {"start_row": 4, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
+    "DATA": {"start_row": 3, "pnr_col": 1, "train_col": 5, "class_col": 6, "from_col": 2, "to_col": 3, "berth_col": 10, "doj_col": 7, "headings": EQ_HEADINGS},
 
-    # FINAL & DATA2: same layout — data rows start at row 6
+    # FINAL starts at row 6; DATA2 starts at row 4
     # Cols: A=T/N, B=CLASS, C=FROM, D=TO, E=BOARDING, F=T/BERTHS, G=PASS_NAME, H=PASS_PH, I=PURPOSE,
     #       J=ADDRESS, K=FROM_STN, L=TO_STN, M=DOJ, N=RECOMMENDATION ...
     "FINAL": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
-    "DATA2": {"start_row": 6, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
+    "DATA2": {"start_row": 4, "pnr_col": 7, "train_col": 1, "class_col": 2, "from_col": 10, "to_col": 11, "berth_col": 5, "doj_col": 12, "headings": EQ_HEADINGS},
 
     "EMAIL_DATA": {"start_row": 2, "pnr_col": 6, "train_col": 8, "class_col": 12, "from_col": 9, "to_col": 10, "berth_col": 15, "doj_col": 11, "headings": EQ_HEADINGS},
     "NOTE": {"start_row": 2, "pnr_col": None, "train_col": 0, "class_col": None, "from_col": None, "to_col": None, "berth_col": None, "doj_col": None, "headings": []}
@@ -310,9 +313,9 @@ SHEET_CONFIG = {
 @st.cache_data(ttl=10, show_spinner=False)
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
-    gc = init_sheets()
-    sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
-    all_data = sheet.get_all_values()
+    started = time.monotonic()
+    log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
+    all_data = read_worksheet(sheet_name, sheet_id)
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
     if len(all_data) < start_row:
@@ -338,23 +341,21 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     ]
     dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
     dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    log_event("DATA_PROCESSING_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, row_count=len(dataframe), duration_ms=round((time.monotonic()-started)*1000, 2))
     return dataframe
 
 
 def load_sheet_data_cached(sheet_name, sheet_id):
     # Exceptions are caught outside the cached function so failed/empty reads are not cached.
     try:
+        log_event("CACHE_LOOKUP", logging.INFO, logger=logger, worksheet=sheet_name, cache="streamlit_ttl_10s")
         fingerprint = "{}:{}".format(
             GSPREAD_CREDENTIALS.get("client_email", ""),
             GSPREAD_CREDENTIALS.get("private_key_id", ""),
         ) if GSPREAD_CREDENTIALS else "missing"
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
-        logger.exception(
-            "Google Sheets read failed (worksheet=%s, error_type=%s).",
-            sheet_name,
-            type(exc).__name__,
-        )
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name, error_type=type(exc).__name__, exc_info=True)
         st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
 
@@ -504,7 +505,9 @@ def process_extracted_records(records):
 # Gemini Parser
 # =====================================================================
 def gemini_universal_parser(input_data, input_type, mime_type, progress_callback=None):
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}'
+    url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+    started = time.monotonic()
+    log_event("GEMINI_REQUEST_STARTED", logging.INFO, logger=logger, model="gemini-2.5-flash", operation="document_parser")
     system_prompt = """You are TSKEQ Bot's AI extraction engine. You are an EXPERT at reading messy, handwritten, torn, or low-quality railway forms.
 
 === YOUR SPECIAL SKILL ===
@@ -627,9 +630,25 @@ INPUT DATA:
     if progress_callback: progress_callback(30, "Sending to Gemini...")
     payload = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.4, "maxOutputTokens": 16384}}
     try:
-        headers = {"Content-Type": "application/json"}
-        response = requests.post(url, json=payload, headers=headers, timeout=120)
-        if response.status_code != 200: return {'error': f'Gemini API Error: {response.status_code}'}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
+        response = None
+        for attempt in range(2):
+            try:
+                response = requests.post(url, json=payload, headers=headers, timeout=120)
+            except requests.RequestException:
+                if attempt == 0:
+                    log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash", operation="document_parser")
+                    time.sleep(1.0)
+                    continue
+                raise
+            if response.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash", operation="document_parser", status_code=response.status_code)
+                time.sleep(1.0)
+                continue
+            break
+        if response.status_code != 200:
+            log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash", operation="document_parser", status_code=response.status_code, duration_ms=round((time.monotonic()-started)*1000, 2))
+            return {'error': f'Gemini API Error: {response.status_code}'}
         data = response.json()
         if not data.get('candidates') or not data['candidates'][0].get('content', {}).get('parts'):
             return {'error': 'Empty response from Gemini'}
@@ -653,9 +672,11 @@ INPUT DATA:
         if progress_callback: progress_callback(90, "Processing records...")
         result = process_extracted_records(records)
         if progress_callback: progress_callback(100, "Complete!")
+        log_event("GEMINI_RESPONSE_SUCCESS", logging.INFO, logger=logger, model="gemini-2.5-flash", operation="document_parser", duration_ms=round((time.monotonic()-started)*1000, 2))
         return result
     except Exception as e:
-        return {'error': f'Parser Error: {e}'}
+        log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash", operation="document_parser", error_type=type(e).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return {'error': f'Parser Error: {type(e).__name__}'}
 
 # =====================================================================
 # Drive Upload
@@ -713,37 +734,38 @@ def save_to_sheet(sheet, records):
 # Get Sheet Context for Chat
 # =====================================================================
 def get_sheet_context():
-    """Read the EQ worksheet for AI context using the shared service-account client."""
+    started = time.monotonic()
     try:
-        gc = init_sheets()
-        spreadsheet = gc.open_by_key(SHEET_ID)
-        eq_sheet = spreadsheet.worksheet("EQ")
-        all_data = eq_sheet.get_all_values()
+        log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet="EQ")
+        all_data = read_worksheet("EQ", SHEET_ID)
         if not all_data or len(all_data) < 4:
-            logger.warning("EQ worksheet opened but its expected header row (row 4) was not found.")
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
         summary = "EQ Sheet has {} records.\n".format(total)
-        if total:
-            sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
-            summary += "Recent records:\n"
-            for row in sample:
-                if len(row) > 7:
-                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
-                        row[1] if len(row) > 1 else "",
-                        row[5] if len(row) > 5 else "",
-                        row[7] if len(row) > 7 else "",
-                    )
-        logger.info("EQ worksheet read succeeded: %s data rows.", total)
+        for row in (all_data[-5:] if len(all_data) > 5 else all_data[4:]):
+            if len(row) > 7:
+                summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
+                    row[1] if len(row) > 1 else "", row[5] if len(row) > 5 else "",
+                    row[7] if len(row) > 7 else "")
+        log_event("DATA_PROCESSING_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", row_count=total,
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
         return summary
     except Exception as exc:
-        logger.exception("EQ worksheet context read failed (error_type=%s).", type(exc).__name__)
-        return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet="EQ",
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return "EQ sheet data is currently unavailable. Please check Render Application Logs for the diagnostic."
 
 # =====================================================================
 # Chat with Gemini
 # =====================================================================
 def chat_with_gemini(user_message, chat_history):
+    request_id = start_request()
+    started = time.monotonic()
+    query = str(user_message or "")
+    log_event("USER_QUERY_RECEIVED", logging.INFO, logger=logger, query_length=len(query))
+    if "eq" in query.lower() and "summary" in query.lower():
+        log_event("EQ_SUMMARY_REQUESTED", logging.INFO, logger=logger)
+    log_event("GEMINI_REQUEST_STARTED", logging.INFO, logger=logger, model="gemini-2.5-flash")
     try:
         model = init_gemini()
         context = get_sheet_context()
@@ -762,14 +784,36 @@ Instructions:
 
 Previous conversation:
 """
-        for msg in chat_history[-10:]:
-            if msg['role'] == 'user': system_prompt += f"User: {msg['content']}\n"
-            else: system_prompt += f"Assistant: {msg['content']}\n"
-        system_prompt += f"\nUser: {user_message}\nAssistant:"
-        response = model.generate_content(system_prompt)
-        return response.text
-    except Exception as e:
-        return f"⚠️ Error: Could not process your request. Please try again later. ({str(e)})"
+        for msg in (chat_history or [])[-10:]:
+            if msg.get('role') == 'user': system_prompt += f"User: {msg.get('content', '')}\\n"
+            else: system_prompt += f"Assistant: {msg.get('content', '')}\\n"
+        system_prompt += f"\\nUser: {query}\\nAssistant:"
+        response = None
+        for attempt in range(2):
+            try:
+                response = model.generate_content(system_prompt, request_options={"timeout": 60})
+                break
+            except Exception as retry_exc:
+                retryable = type(retry_exc).__name__ in ("ResourceExhausted", "ServiceUnavailable", "DeadlineExceeded", "TooManyRequests") or any(
+                    code in str(retry_exc) for code in ("429", "500", "502", "503", "504")
+                )
+                if attempt == 0 and retryable:
+                    log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash")
+                    time.sleep(1.0)
+                    continue
+                raise
+        answer = getattr(response, "text", None)
+        if not answer:
+            raise ValueError("Gemini returned an empty response.")
+        log_event("GEMINI_RESPONSE_SUCCESS", logging.INFO, logger=logger, model="gemini-2.5-flash",
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
+        return answer
+    except Exception as exc:
+        log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash",
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return "⚠️ Error: Could not process your request. Please try again later."
+    finally:
+        end_request()
 
 # =====================================================================
 # Weather Functions
@@ -1384,7 +1428,7 @@ def format_schedule_result(data, start=0, chunk=20):
 # Passport Photo Functions
 # =====================================================================
 def remove_background(image_data):
-    key = str(st.secrets.get("REMOVE_BG_API_KEY", "")).strip()
+    key = str(os.getenv("REMOVE_BG_API_KEY") or _read_streamlit_secret("REMOVE_BG_API_KEY", "")).strip()
     if not key: key = str(os.environ.get("REMOVE_BG_API_KEY", "")).strip()
     if not key and "remove_bg_key" in st.session_state: key = str(st.session_state.remove_bg_key).strip()
     if not key: return None
@@ -2711,6 +2755,15 @@ AQUARIUM_BG_HTML = """
 
 
 def main():
+    session_id = st.session_state.get("runtime_session_id")
+    if not session_id:
+        session_id = uuid.uuid4().hex[:12]
+        st.session_state.runtime_session_id = session_id
+        set_session_context(session_id)
+        log_event("SESSION_STARTED", logging.INFO, logger=logger)
+        log_event("APP_OPENED", logging.INFO, logger=logger)
+    else:
+        set_session_context(session_id)
     # Always update last_refresh to current time on page load so sync time matches live time
     st.session_state.last_refresh = time.time()
 

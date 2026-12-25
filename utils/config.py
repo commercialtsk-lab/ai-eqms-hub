@@ -4,64 +4,55 @@ import os
 
 import streamlit as st
 
+from utils.logging_config import configure_logging, log_event
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 
 def _read_streamlit_secret(name, default=None):
-    """Read Streamlit secrets safely when secrets.toml is not configured."""
     try:
         return st.secrets.get(name, default)
     except Exception:
         return default
 
 
-# Keep Gemini configuration independent from Google Sheets credentials.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or _read_streamlit_secret("GEMINI_API_KEY")
-
 EXPECTED_GSPREAD_SERVICE_ACCOUNT = "bot-new@railwaybotnew.iam.gserviceaccount.com"
 
 
 def _load_gspread_credentials():
-    """Load and validate the Google service-account JSON without logging secrets."""
     raw = os.getenv("GSPREAD_CREDENTIALS")
     source = "environment"
-    if not raw:
+    if raw is None or raw == "":
         raw = _read_streamlit_secret("GSPREAD_CREDENTIALS")
         source = "Streamlit secrets"
-
     if not raw:
+        log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="MissingCredentials", source=source)
         return None, "GSPREAD_CREDENTIALS is not configured in the environment or Streamlit secrets."
-
     try:
         credentials = json.loads(raw) if isinstance(raw, str) else dict(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
-        logger.error("Google Sheets credentials could not be parsed as JSON (source=%s).", source)
+        log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="InvalidCredentialJSON", source=source)
         return None, "GSPREAD_CREDENTIALS is not valid JSON."
-
     if not isinstance(credentials, dict):
         return None, "GSPREAD_CREDENTIALS must contain a service-account JSON object."
 
-    private_key = credentials.get("private_key")
-    client_email = credentials.get("client_email")
-    required = ("type", "project_id", "private_key", "client_email", "token_uri")
+    required = ("type", "project_id", "private_key", "client_email", "token_uri", "private_key_id")
     missing = [field for field in required if not credentials.get(field)]
     if missing:
-        logger.error("Google Sheets credential JSON is missing required fields: %s", ", ".join(missing))
+        log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="MissingCredentialFields", source=source)
         return None, "GSPREAD_CREDENTIALS is missing required service-account fields."
-
     if credentials.get("type") != "service_account":
         return None, "GSPREAD_CREDENTIALS is not a service-account credential."
-
-    if client_email != EXPECTED_GSPREAD_SERVICE_ACCOUNT:
-        logger.error("Unexpected Google Sheets service-account identity: %s", client_email)
+    if credentials.get("client_email") != EXPECTED_GSPREAD_SERVICE_ACCOUNT:
+        log_event("GOOGLE_AUTH_FAILED", logging.ERROR, logger=logger, error_type="UnexpectedServiceAccount", source=source)
         return None, "GSPREAD_CREDENTIALS does not match the configured service account."
 
-    # Render environment variables sometimes contain literal backslash-n sequences.
-    credentials["private_key"] = str(private_key).replace("\\n", "\n").strip()
+    credentials["private_key"] = str(credentials["private_key"]).replace("\\n", "\n").strip()
     if "-----BEGIN PRIVATE KEY-----" not in credentials["private_key"] or "-----END PRIVATE KEY-----" not in credentials["private_key"]:
         return None, "The service-account private-key field is not in valid PEM format."
-
-    logger.info("Google Sheets credentials parsed successfully (source=%s, identity=%s).", source, client_email)
+    log_event("GOOGLE_CREDENTIALS_PARSED", logging.INFO, logger=logger, source=source, service_account=EXPECTED_GSPREAD_SERVICE_ACCOUNT)
     return credentials, None
 
 
