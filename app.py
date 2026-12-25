@@ -9,7 +9,11 @@
 
 import os
 import logging
+import uuid
 import streamlit as st
+from utils.logging_config import configure_logging, log_event, set_session_context, start_request, end_request
+
+configure_logging()
 import streamlit.components.v1 as components
 import pandas as pd
 import json
@@ -23,7 +27,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
+from utils.config import GEMINI_API_KEY, GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
 from utils.sheets import init_sheets, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -81,7 +85,6 @@ def format_datetime(dt=None):
 # =====================================================================
 # Secrets & Configuration
 # =====================================================================
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY")
 WEATHER_API_KEY = st.secrets.get("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
 TRAIN_GIF_URL = "https://upload.wikimedia.org/wikipedia/commons/2/2f/Steam_locomotive_work.gif"
 
@@ -310,9 +313,16 @@ SHEET_CONFIG = {
 @st.cache_data(ttl=10, show_spinner=False)
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
+    started = time.monotonic()
+    log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
+    log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
     gc = init_sheets()
-    sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
+    spreadsheet = gc.open_by_key(sheet_id)
+    log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
+    sheet = spreadsheet.worksheet(sheet_name)
+    log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
     all_data = sheet.get_all_values()
+    log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, row_count=len(all_data), column_count=max((len(row) for row in all_data), default=0))
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
     if len(all_data) < start_row:
@@ -338,23 +348,21 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     ]
     dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
     dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    log_event("DATA_PROCESSING_SUCCESS", logging.INFO, logger=logger, worksheet=sheet_name, row_count=len(dataframe), duration_ms=round((time.monotonic()-started)*1000, 2))
     return dataframe
 
 
 def load_sheet_data_cached(sheet_name, sheet_id):
     # Exceptions are caught outside the cached function so failed/empty reads are not cached.
     try:
+        log_event("CACHE_LOOKUP", logging.INFO, logger=logger, worksheet=sheet_name, cache="streamlit_ttl_10s")
         fingerprint = "{}:{}".format(
             GSPREAD_CREDENTIALS.get("client_email", ""),
             GSPREAD_CREDENTIALS.get("private_key_id", ""),
         ) if GSPREAD_CREDENTIALS else "missing"
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
-        logger.exception(
-            "Google Sheets read failed (worksheet=%s, error_type=%s).",
-            sheet_name,
-            type(exc).__name__,
-        )
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name, error_type=type(exc).__name__, exc_info=True)
         st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
 
@@ -713,37 +721,44 @@ def save_to_sheet(sheet, records):
 # Get Sheet Context for Chat
 # =====================================================================
 def get_sheet_context():
-    """Read the EQ worksheet for AI context using the shared service-account client."""
+    started = time.monotonic()
     try:
+        log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
         gc = init_sheets()
         spreadsheet = gc.open_by_key(SHEET_ID)
+        log_event("SPREADSHEET_OPEN_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", spreadsheet_id=SHEET_ID)
         eq_sheet = spreadsheet.worksheet("EQ")
+        log_event("WORKSHEET_READ_STARTED", logging.INFO, logger=logger, worksheet="EQ")
         all_data = eq_sheet.get_all_values()
+        log_event("WORKSHEET_READ_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", row_count=len(all_data),
+                  column_count=max((len(row) for row in all_data), default=0),
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
         if not all_data or len(all_data) < 4:
-            logger.warning("EQ worksheet opened but its expected header row (row 4) was not found.")
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
-        summary = "EQ Sheet has {} records.\n".format(total)
-        if total:
-            sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
-            summary += "Recent records:\n"
-            for row in sample:
-                if len(row) > 7:
-                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
-                        row[1] if len(row) > 1 else "",
-                        row[5] if len(row) > 5 else "",
-                        row[7] if len(row) > 7 else "",
-                    )
-        logger.info("EQ worksheet read succeeded: %s data rows.", total)
+        summary = "EQ Sheet has {} records.\\n".format(total)
+        for row in (all_data[-5:] if len(all_data) > 5 else all_data[4:]):
+            if len(row) > 7:
+                summary += "PNR: {}, Train: {}, DOJ: {}\\n".format(
+                    row[1] if len(row) > 1 else "", row[5] if len(row) > 5 else "",
+                    row[7] if len(row) > 7 else "")
         return summary
     except Exception as exc:
-        logger.exception("EQ worksheet context read failed (error_type=%s).", type(exc).__name__)
-        return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet="EQ",
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return "EQ sheet data is currently unavailable. Please check Render Application Logs for the diagnostic."
 
 # =====================================================================
 # Chat with Gemini
 # =====================================================================
 def chat_with_gemini(user_message, chat_history):
+    request_id = start_request()
+    started = time.monotonic()
+    query = str(user_message or "")
+    log_event("USER_QUERY_RECEIVED", logging.INFO, logger=logger, query_length=len(query))
+    if "eq" in query.lower() and "summary" in query.lower():
+        log_event("EQ_SUMMARY_REQUESTED", logging.INFO, logger=logger)
+    log_event("GEMINI_REQUEST_STARTED", logging.INFO, logger=logger, model="gemini-2.5-flash")
     try:
         model = init_gemini()
         context = get_sheet_context()
@@ -762,14 +777,23 @@ Instructions:
 
 Previous conversation:
 """
-        for msg in chat_history[-10:]:
-            if msg['role'] == 'user': system_prompt += f"User: {msg['content']}\n"
-            else: system_prompt += f"Assistant: {msg['content']}\n"
-        system_prompt += f"\nUser: {user_message}\nAssistant:"
-        response = model.generate_content(system_prompt)
-        return response.text
-    except Exception as e:
-        return f"⚠️ Error: Could not process your request. Please try again later. ({str(e)})"
+        for msg in (chat_history or [])[-10:]:
+            if msg.get('role') == 'user': system_prompt += f"User: {msg.get('content', '')}\\n"
+            else: system_prompt += f"Assistant: {msg.get('content', '')}\\n"
+        system_prompt += f"\\nUser: {query}\\nAssistant:"
+        response = model.generate_content(system_prompt, request_options={"timeout": 60})
+        answer = getattr(response, "text", None)
+        if not answer:
+            raise ValueError("Gemini returned an empty response.")
+        log_event("GEMINI_RESPONSE_SUCCESS", logging.INFO, logger=logger, model="gemini-2.5-flash",
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
+        return answer
+    except Exception as exc:
+        log_event("GEMINI_REQUEST_FAILED", logging.ERROR, logger=logger, model="gemini-2.5-flash",
+                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        return "⚠️ Error: Could not process your request. Please try again later."
+    finally:
+        end_request()
 
 # =====================================================================
 # Weather Functions
@@ -2711,6 +2735,14 @@ AQUARIUM_BG_HTML = """
 
 
 def main():
+    session_id = st.session_state.get("runtime_session_id")
+    if not session_id:
+        session_id = uuid.uuid4().hex[:12]
+        st.session_state.runtime_session_id = session_id
+        set_session_context(session_id)
+        log_event("SESSION_STARTED", logging.INFO, logger=logger)
+    else:
+        set_session_context(session_id)
     # Always update last_refresh to current time on page load so sync time matches live time
     st.session_state.last_refresh = time.time()
 
