@@ -133,7 +133,10 @@ def load_sheet_data_cached(sheet_name, sheet_id=SHEET_ID):
     try:
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
+        error_type = type(exc).__name__
+        error_text = str(exc).replace("\\n", " ")[:700]
+        print("EQMS_SHEETS_VISIBLE_DIAGNOSTIC [{}]: {}: {}".format(sheet_name, error_type, error_text), flush=True)
         log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name,
-                  error_type=type(exc).__name__, exc_info=True)
-        st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
+                  error_type=error_type, exc_info=True)
+        st.error("Google Sheets diagnostic — {} worksheet — {}: {}".format(sheet_name, error_type, error_text))
         return pd.DataFrame()
