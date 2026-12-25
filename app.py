@@ -753,9 +753,13 @@ def get_sheet_context():
                   duration_ms=round((time.monotonic()-started)*1000, 2))
         return summary
     except Exception as exc:
+        error_type = type(exc).__name__
+        error_text = str(exc).replace("\\n", " ")[:500]
+        print("EQMS_SHEETS_VISIBLE_DIAGNOSTIC: {}: {}".format(error_type, error_text), flush=True)
         log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet="EQ",
-                  error_type=type(exc).__name__, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
-        return "EQ sheet data is currently unavailable. Please check Render Application Logs for the diagnostic."
+                  error_type=error_type, duration_ms=round((time.monotonic()-started)*1000, 2), exc_info=True)
+        st.error("Google Sheets diagnostic — {}: {}".format(error_type, error_text))
+        return "EQ sheet data is unavailable. The exact connection error is displayed above.";
 
 # =====================================================================
 # Chat with Gemini
