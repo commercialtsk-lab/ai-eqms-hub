@@ -369,14 +369,10 @@ def load_sheet_data_cached(sheet_name, sheet_id):
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
         message = str(exc).lower()
-        if stage == "authentication" or "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+        if "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
             log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
-        if stage == "spreadsheet_open":
-            log_event("SPREADSHEET_OPEN_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
-        if stage == "worksheet_read":
-            log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
-        if stage == "data_processing":
-            log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
         logger.exception("Google Sheets read failed for worksheet=%s.", sheet_name)
         st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
