@@ -8,6 +8,7 @@
 # =====================================================================
 
 import os
+import logging
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -22,8 +23,8 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import google.generativeai as genai
-import gspread
-from oauth2client.service_account import ServiceAccountCredentials
+from utils.config import GSPREAD_CREDENTIALS, GSPREAD_CREDENTIALS_ERROR, SHEET_ID, DRIVE_FOLDER_ID
+from utils.sheets import init_sheets, get_service_account_credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 from fpdf import FPDF
@@ -34,6 +35,8 @@ import matplotlib.pyplot as plt
 from matplotlib.table import Table as MplTable
 import numpy as np
 from PIL import Image, ImageDraw
+
+logger = logging.getLogger(__name__)
 
 # =====================================================================
 # NTES Client (Indian Railways API)
@@ -79,15 +82,17 @@ def format_datetime(dt=None):
 # Secrets & Configuration
 # =====================================================================
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY")
-GSPREAD_CREDENTIALS = st.secrets.get("GSPREAD_CREDENTIALS")
 WEATHER_API_KEY = st.secrets.get("WEATHER_API_KEY", "7fff411d9ecb183d6053870fc40823c9")
-DRIVE_FOLDER_ID = "1H1gf8WqfoTYFT_pU9WfIDLrHg-NpuUSI"
-SHEET_ID = "1QcS3ZF3YYxSEykG0KiOUuXbTdBh0DMHdMgoqa9t8yrI"
 TRAIN_GIF_URL = "https://upload.wikimedia.org/wikipedia/commons/2/2f/Steam_locomotive_work.gif"
 
-if not GEMINI_API_KEY or not GSPREAD_CREDENTIALS:
-    st.error("Missing credentials! Please check secrets.toml")
+if not GEMINI_API_KEY:
+    st.error("Gemini API key is missing. Please check the existing Gemini configuration.")
     st.stop()
+
+if not GSPREAD_CREDENTIALS:
+    st.warning("Google Sheets is not connected: {} Chat and other features remain available.".format(
+        GSPREAD_CREDENTIALS_ERROR or "service-account credentials are missing."
+    ))
 
 # =====================================================================
 # Session State Defaults
@@ -192,18 +197,9 @@ def init_gemini():
     genai.configure(api_key=GEMINI_API_KEY)
     return genai.GenerativeModel('gemini-2.5-flash')
 
-@st.cache_resource
-def init_sheets():
-    scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(GSPREAD_CREDENTIALS, scope)
-    return gspread.authorize(creds)
-
-@st.cache_resource
 def init_drive():
-    creds_dict = dict(GSPREAD_CREDENTIALS)
-    creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
     scopes = ['https://www.googleapis.com/auth/drive.file']
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scopes)
+    creds = get_service_account_credentials(scopes)
     return build('drive', 'v3', credentials=creds)
 
 # =====================================================================
@@ -312,37 +308,54 @@ SHEET_CONFIG = {
 # Load Sheet Data
 # =====================================================================
 @st.cache_data(ttl=10, show_spinner=False)
+def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
+    del credential_fingerprint
+    gc = init_sheets()
+    sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
+    all_data = sheet.get_all_values()
+    config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
+    start_row = config["start_row"]
+    if len(all_data) < start_row:
+        return pd.DataFrame()
+    headers_raw = all_data[start_row - 2] if start_row > 1 else (all_data[0] if all_data else [])
+    data_rows = all_data[start_row - 1:] if start_row <= len(all_data) else []
+    if not data_rows:
+        return pd.DataFrame()
+    seen = {}
+    unique_headers = []
+    for header in headers_raw:
+        header_text = str(header).strip() or "Unnamed"
+        if header_text in seen:
+            seen[header_text] += 1
+            unique_headers.append("{}_{}".format(header_text, seen[header_text]))
+        else:
+            seen[header_text] = 0
+            unique_headers.append(header_text)
+    max_cols = len(unique_headers)
+    padded_rows = [
+        (list(row) + [""] * max(0, max_cols - len(row)))[:max_cols]
+        for row in data_rows
+    ]
+    dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
+    dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    return dataframe
+
+
 def load_sheet_data_cached(sheet_name, sheet_id):
+    # Exceptions are caught outside the cached function so failed/empty reads are not cached.
     try:
-        gc = init_sheets()
-        sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
-        all_data = sheet.get_all_values()
-        config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
-        start_row = config["start_row"]
-        if len(all_data) < start_row: return pd.DataFrame()
-        headers_raw = all_data[start_row - 2] if start_row > 1 else (all_data[0] if all_data else [])
-        data_rows = all_data[start_row - 1:] if start_row <= len(all_data) else []
-        seen = {}
-        unique_headers = []
-        for h in headers_raw:
-            h_str = str(h).strip() or "Unnamed"
-            if h_str in seen:
-                seen[h_str] += 1
-                unique_headers.append(f"{h_str}_{seen[h_str]}")
-            else:
-                seen[h_str] = 0
-                unique_headers.append(h_str)
-        if not data_rows: return pd.DataFrame()
-        max_cols = len(unique_headers)
-        padded_rows = []
-        for row in data_rows:
-            padded = list(row) + [''] * (max_cols - len(row))
-            padded_rows.append(padded[:max_cols])
-        df = pd.DataFrame(padded_rows, columns=unique_headers)
-        df['_sheet_row'] = list(range(start_row, start_row + len(df)))
-        return df
-    except Exception as e:
-        st.error(f"Error loading {sheet_name}: {e}")
+        fingerprint = "{}:{}".format(
+            GSPREAD_CREDENTIALS.get("client_email", ""),
+            GSPREAD_CREDENTIALS.get("private_key_id", ""),
+        ) if GSPREAD_CREDENTIALS else "missing"
+        return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
+    except Exception as exc:
+        logger.exception(
+            "Google Sheets read failed (worksheet=%s, error_type=%s).",
+            sheet_name,
+            type(exc).__name__,
+        )
+        st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
 
 # =====================================================================
@@ -700,21 +713,32 @@ def save_to_sheet(sheet, records):
 # Get Sheet Context for Chat
 # =====================================================================
 def get_sheet_context():
+    """Read the EQ worksheet for AI context using the shared service-account client."""
     try:
         gc = init_sheets()
-        eq_sheet = gc.open_by_key(SHEET_ID).worksheet("EQ")
+        spreadsheet = gc.open_by_key(SHEET_ID)
+        eq_sheet = spreadsheet.worksheet("EQ")
         all_data = eq_sheet.get_all_values()
+        if not all_data or len(all_data) < 4:
+            logger.warning("EQ worksheet opened but its expected header row (row 4) was not found.")
+            return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
-        summary = f"EQ Sheet has {total} records.\n"
-        if total > 0:
+        summary = "EQ Sheet has {} records.\n".format(total)
+        if total:
             sample = all_data[-5:] if len(all_data) > 5 else all_data[4:]
             summary += "Recent records:\n"
             for row in sample:
                 if len(row) > 7:
-                    summary += f"PNR: {row[1] if len(row)>1 else ''}, Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\n"
+                    summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
+                        row[1] if len(row) > 1 else "",
+                        row[5] if len(row) > 5 else "",
+                        row[7] if len(row) > 7 else "",
+                    )
+        logger.info("EQ worksheet read succeeded: %s data rows.", total)
         return summary
-    except Exception:
-        return "Sheet data temporarily unavailable."
+    except Exception as exc:
+        logger.exception("EQ worksheet context read failed (error_type=%s).", type(exc).__name__)
+        return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
 
 # =====================================================================
 # Chat with Gemini

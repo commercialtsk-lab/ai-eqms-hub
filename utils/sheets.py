@@ -1,8 +1,18 @@
-import streamlit as st
-import pandas as pd
+"""Shared, validated Google Sheets authentication and data access."""
+import logging
+
 import gspread
-from oauth2client.service_account import ServiceAccountCredentials
-from utils.config import GSPREAD_CREDENTIALS, SHEET_ID
+import pandas as pd
+import streamlit as st
+from google.oauth2.service_account import Credentials
+
+from utils.config import (
+    GSPREAD_CREDENTIALS,
+    GSPREAD_CREDENTIALS_ERROR,
+    SHEET_ID,
+)
+
+logger = logging.getLogger(__name__)
 
 SHEET_CONFIG = {
     "EQ": {"start_row": 5, "pnr_col": 1, "train_col": 5, "doj_col": 7},
@@ -11,44 +21,101 @@ SHEET_CONFIG = {
     "DATA2": {"start_row": 4, "pnr_col": 7, "train_col": 1, "doj_col": 12},
 }
 
-@st.cache_resource
+SHEETS_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+
+def _credential_fingerprint():
+    """Non-secret cache key; key rotation creates a fresh authorized client."""
+    if GSPREAD_CREDENTIALS:
+        return "{}:{}".format(
+            GSPREAD_CREDENTIALS.get("client_email", ""),
+            GSPREAD_CREDENTIALS.get("private_key_id", ""),
+        )
+    return "missing"
+
+
+def get_service_account_credentials(scopes=None):
+    """Create short-lived google-auth credentials from validated service-account data."""
+    if GSPREAD_CREDENTIALS_ERROR:
+        raise ValueError(GSPREAD_CREDENTIALS_ERROR)
+    if not GSPREAD_CREDENTIALS:
+        raise RuntimeError("Google Sheets service-account credentials are not configured.")
+
+    try:
+        return Credentials.from_service_account_info(
+            dict(GSPREAD_CREDENTIALS),
+            scopes=scopes or SHEETS_SCOPES,
+        )
+    except Exception as exc:
+        logger.error("Google service-account credential construction failed (%s).", type(exc).__name__)
+        raise
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_sheets_client(credential_fingerprint):
+    # The fingerprint invalidates this resource cache when the service-account key changes.
+    del credential_fingerprint
+    credentials = get_service_account_credentials(SHEETS_SCOPES)
+    client = gspread.authorize(credentials)
+    logger.info(
+        "Google Sheets client authorized for service account %s.",
+        GSPREAD_CREDENTIALS.get("client_email", "unknown"),
+    )
+    return client
+
+
 def init_sheets():
-    scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(GSPREAD_CREDENTIALS, scope)
-    return gspread.authorize(creds)
+    """Return the shared gspread client, keyed by the active credential version."""
+    return _cached_sheets_client(_credential_fingerprint())
+
 
 @st.cache_data(ttl=10, show_spinner=False)
-def load_sheet_data_cached(sheet_name, sheet_id):
+def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
+    del credential_fingerprint
+    gc = init_sheets()
+    worksheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
+    all_data = worksheet.get_all_values()
+
+    config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
+    start_row = config["start_row"]
+    if len(all_data) < start_row:
+        return pd.DataFrame()
+
+    headers_raw = all_data[start_row - 2] if start_row > 1 else (all_data[0] if all_data else [])
+    data_rows = all_data[start_row - 1:] if start_row <= len(all_data) else []
+    if not data_rows:
+        return pd.DataFrame()
+
+    seen = {}
+    unique_headers = []
+    for header in headers_raw:
+        header_text = str(header).strip() or "Unnamed"
+        if header_text in seen:
+            seen[header_text] += 1
+            unique_headers.append("{}_{}".format(header_text, seen[header_text]))
+        else:
+            seen[header_text] = 0
+            unique_headers.append(header_text)
+
+    max_cols = len(unique_headers)
+    padded_rows = [(list(row) + [""] * max(0, max_cols - len(row)))[:max_cols] for row in data_rows]
+    dataframe = pd.DataFrame(padded_rows, columns=unique_headers)
+    dataframe["_sheet_row"] = list(range(start_row, start_row + len(dataframe)))
+    return dataframe
+
+
+def load_sheet_data_cached(sheet_name, sheet_id=SHEET_ID):
+    """Load data; failed API calls are logged and are not cached as empty results."""
     try:
-        gc = init_sheets()
-        sheet = gc.open_by_key(sheet_id).worksheet(sheet_name)
-        all_data = sheet.get_all_values()
-        config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
-        start_row = config["start_row"]
-        if len(all_data) < start_row:
-            return pd.DataFrame()
-        headers_raw = all_data[start_row - 2] if start_row > 1 else (all_data[0] if all_data else [])
-        data_rows = all_data[start_row - 1:] if start_row <= len(all_data) else []
-        seen = {}
-        unique_headers = []
-        for h in headers_raw:
-            h_str = str(h).strip() or "Unnamed"
-            if h_str in seen:
-                seen[h_str] += 1
-                unique_headers.append(f"{h_str}_{seen[h_str]}")
-            else:
-                seen[h_str] = 0
-                unique_headers.append(h_str)
-        if not data_rows:
-            return pd.DataFrame()
-        max_cols = len(unique_headers)
-        padded_rows = []
-        for row in data_rows:
-            padded = list(row) + [''] * (max_cols - len(row))
-            padded_rows.append(padded[:max_cols])
-        df = pd.DataFrame(padded_rows, columns=unique_headers)
-        df['_sheet_row'] = list(range(start_row, start_row + len(df)))
-        return df
-    except Exception as e:
-        st.error(f"Error loading {sheet_name}: {e}")
+        return _load_sheet_data_cached(sheet_name, sheet_id, _credential_fingerprint())
+    except Exception as exc:
+        logger.exception(
+            "Google Sheets read failed (worksheet=%s, error_type=%s).",
+            sheet_name,
+            type(exc).__name__,
+        )
+        st.error("Google Sheets could not load the {} worksheet. Check the app logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
