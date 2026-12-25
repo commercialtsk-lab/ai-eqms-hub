@@ -364,7 +364,7 @@ def load_sheet_data_cached(sheet_name, sheet_id):
         key_match = "MATCH" if loaded_key_id == expected_key_id else "MISMATCH"
         print("EQMS_APP_SHEETS_DIAGNOSTIC [{}]: {}: {}; email={}; key_id={}; expected_key_id_match={}".format(sheet_name, error_type, error_text, loaded_email, loaded_key_id, key_match), flush=True)
         log_event("DATA_PROCESSING_FAILED", logging.ERROR, logger=logger, worksheet=sheet_name, error_type=error_type, service_account=loaded_email, private_key_id=loaded_key_id, expected_key_id_match=key_match, exc_info=True)
-        st.error("Google Sheets diagnostic — {} worksheet — {}: {} | Credential source: {} | Loaded account: {} | Loaded key ID: {} | Verified local key ID match: {}".format(sheet_name, error_type, error_text, GSPREAD_CREDENTIALS_SOURCE, loaded_email, loaded_key_id, key_match))
+        st.error("Google Sheets diagnostic — {} worksheet — {}: {} | Credential source: {} | Loaded account: {} | Loaded key ID: {} | Verified local key ID match: {}".format(sheet_name, error_type, error_text, ("EQMS_GOOGLE_SERVICE_ACCOUNT_JSON environment" if os.getenv("EQMS_GOOGLE_SERVICE_ACCOUNT_JSON") else ("GSPREAD_CREDENTIALS environment" if os.getenv("GSPREAD_CREDENTIALS") else "Streamlit secrets")), loaded_email, loaded_key_id, key_match))
         return pd.DataFrame()
 
 # =====================================================================
