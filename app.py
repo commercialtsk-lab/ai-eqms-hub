@@ -316,15 +316,19 @@ SHEET_CONFIG = {
 def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
     log_event("CACHE_MISS", cache="sheet_data", worksheet=sheet_name)
+    stage = "authentication"
     log_event("GOOGLE_AUTH_STARTED", operation="load_sheet_data", worksheet=sheet_name)
     gc = init_sheets()
-    log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
+    stage = "spreadsheet_open"
     spreadsheet = gc.open_by_key(sheet_id)
+    log_event("GOOGLE_AUTH_SUCCESS", operation="load_sheet_data", worksheet=sheet_name)
     log_event("SPREADSHEET_OPEN_SUCCESS", worksheet=sheet_name)
     sheet = spreadsheet.worksheet(sheet_name)
+    stage = "worksheet_read"
     log_event("WORKSHEET_READ_STARTED", worksheet=sheet_name)
     all_data = sheet.get_all_values()
     log_event("WORKSHEET_READ_SUCCESS", worksheet=sheet_name, row_count=len(all_data))
+    stage = "data_processing"
     log_event("DATA_PROCESSING_STARTED", worksheet=sheet_name)
     config = SHEET_CONFIG.get(sheet_name, {"start_row": 1})
     start_row = config["start_row"]
@@ -365,10 +369,14 @@ def load_sheet_data_cached(sheet_name, sheet_id):
         return _load_sheet_data_cached(sheet_name, sheet_id, fingerprint)
     except Exception as exc:
         message = str(exc).lower()
-        if "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+        if stage == "authentication" or "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
             log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
-        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
-        log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        if stage == "spreadsheet_open":
+            log_event("SPREADSHEET_OPEN_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        if stage == "worksheet_read":
+            log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
+        if stage == "data_processing":
+            log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet=sheet_name, error_type=type(exc).__name__)
         logger.exception("Google Sheets read failed for worksheet=%s.", sheet_name)
         st.error("Google Sheets could not load the {} worksheet. Check Render Application Logs for the diagnostic.".format(sheet_name))
         return pd.DataFrame()
@@ -731,12 +739,15 @@ def get_sheet_context():
     """Read the EQ worksheet for AI context using the shared service-account client."""
     log_event("SHEET_CONTEXT_REQUESTED", worksheet="EQ")
     try:
+        stage = "authentication"
         log_event("GOOGLE_AUTH_STARTED", operation="eq_context", worksheet="EQ")
         gc = init_sheets()
-        log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
+        stage = "spreadsheet_open"
         spreadsheet = gc.open_by_key(SHEET_ID)
+        log_event("GOOGLE_AUTH_SUCCESS", operation="eq_context", worksheet="EQ")
         log_event("SPREADSHEET_OPEN_SUCCESS", worksheet="EQ")
         eq_sheet = spreadsheet.worksheet("EQ")
+        stage = "worksheet_read"
         log_event("WORKSHEET_READ_STARTED", worksheet="EQ")
         all_data = eq_sheet.get_all_values()
         log_event("WORKSHEET_READ_SUCCESS", worksheet="EQ", row_count=len(all_data))
@@ -744,6 +755,7 @@ def get_sheet_context():
             logger.warning("EQ worksheet opened but expected header row 4 was not found.")
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
+        stage = "data_processing"
         log_event("DATA_PROCESSING_STARTED", worksheet="EQ", records=total)
         summary = "EQ Sheet has {} records.\n".format(total)
         if total > 0:
@@ -755,7 +767,15 @@ def get_sheet_context():
         log_event("DATA_PROCESSING_SUCCESS", worksheet="EQ", records=total)
         return summary
     except Exception as exc:
-        log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        message = str(exc).lower()
+        if stage == "authentication" or "invalid_grant" in message or "invalid jwt" in message or "unauthorized" in message:
+            log_event("GOOGLE_AUTH_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "spreadsheet_open":
+            log_event("SPREADSHEET_OPEN_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "worksheet_read":
+            log_event("WORKSHEET_READ_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
+        if stage == "data_processing":
+            log_event("DATA_PROCESSING_FAILED", logging.ERROR, worksheet="EQ", error_type=type(exc).__name__)
         logger.exception("EQ worksheet context read failed.")
         return "Sheet data temporarily unavailable. The application log contains the Google Sheets diagnostic."
 
