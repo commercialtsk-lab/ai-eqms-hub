@@ -776,6 +776,9 @@ def chat_with_gemini(user_message, chat_history):
     try:
         model = init_gemini()
         context = get_sheet_context()
+        if context.startswith("EQ sheet data is unavailable. The exact connection error is displayed above"):
+            log_event("EQ_CONTEXT_UNAVAILABLE_RETURNING_DIAGNOSTIC", logging.WARNING, logger=logger)
+            return context
         system_prompt = f"""You are TSKEQ Bot - a professional railway EQ assistant. You have access to the EQ sheet data.
 
 Sheet Context:
