@@ -133,7 +133,9 @@ Previous conversation:
         response = model.generate_content(system_prompt)
         return response.text
     except Exception as e:
-        return f"⚠️ Error: Could not process your request. ({str(e)})"
+        import logging
+        logging.getLogger(__name__).exception("Utility Gemini request failed.")
+        return "⚠️ Error: Could not process your request. Please try again later."
 
 def chat_with_gemini(user_message, chat_history):
     with operation_context():
