@@ -18,7 +18,7 @@ def _read_streamlit_secret(name, default=None):
 
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or _read_streamlit_secret("GEMINI_API_KEY")
-EXPECTED_GSPREAD_SERVICE_ACCOUNT = "eqms-sheets-bot@brazzaville-518818-s7.iam.gserviceaccount.com"
+EXPECTED_GSPREAD_SERVICE_ACCOUNT = "bot-new@railwaybotnew.iam.gserviceaccount.com"
 
 
 GSPREAD_CREDENTIALS_SOURCE = "not_loaded"
