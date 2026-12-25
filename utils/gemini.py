@@ -147,7 +147,20 @@ Previous conversation:
             else:
                 system_prompt += f"Assistant: {msg.get('content', '')}\n"
         system_prompt += f"\nUser: {query}\nAssistant:"
-        response = model.generate_content(system_prompt, request_options={"timeout": 60})
+        response = None
+        for attempt in range(2):
+            try:
+                response = model.generate_content(system_prompt, request_options={"timeout": 60})
+                break
+            except Exception as retry_exc:
+                retryable = type(retry_exc).__name__ in ("ResourceExhausted", "ServiceUnavailable", "DeadlineExceeded", "TooManyRequests") or any(
+                    code in str(retry_exc) for code in ("429", "500", "502", "503", "504")
+                )
+                if attempt == 0 and retryable:
+                    log_event("GEMINI_RETRY", logging.WARNING, logger=logger, model="gemini-2.5-flash")
+                    time.sleep(1.0)
+                    continue
+                raise
         answer = getattr(response, "text", None)
         if not answer:
             raise ValueError("Gemini returned an empty response.")
@@ -165,6 +178,7 @@ Previous conversation:
 def get_sheet_context():
     started = time.monotonic()
     try:
+        log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet="EQ")
         all_data = read_worksheet("EQ", SHEET_ID)
         total = max(0, len(all_data) - 4)
         if len(all_data) < 4:
@@ -174,6 +188,8 @@ def get_sheet_context():
             if len(row) > 7:
                 # Do not log or otherwise expose passenger identifiers in application logs.
                 summary += f"Train: {row[5] if len(row)>5 else ''}, DOJ: {row[7] if len(row)>7 else ''}\n"
+        log_event("DATA_PROCESSING_SUCCESS", logging.INFO, logger=logger, worksheet="EQ", row_count=total,
+                  duration_ms=round((time.monotonic()-started)*1000, 2))
         return summary
     except Exception as exc:
         log_event("WORKSHEET_READ_FAILED", logging.ERROR, logger=logger, worksheet="EQ",
