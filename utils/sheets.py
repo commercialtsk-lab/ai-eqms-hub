@@ -57,7 +57,7 @@ def init_sheets(force_refresh=False):
     return _cached_sheets_client(_credential_fingerprint())
 
 
-def _read_worksheet(sheet_name, sheet_id, retry=True):
+def read_worksheet(sheet_name, sheet_id, retry=True):
     started = time.monotonic()
     log_event("SPREADSHEET_OPEN_STARTED", logging.INFO, logger=logger, worksheet=sheet_name, spreadsheet_id=sheet_id)
     try:
@@ -73,7 +73,7 @@ def _read_worksheet(sheet_name, sheet_id, retry=True):
             log_event("GOOGLE_SHEETS_RETRY", logging.WARNING, logger=logger, worksheet=sheet_name)
             time.sleep(1.0)
             init_sheets(force_refresh=True)
-            return _read_worksheet(sheet_name, sheet_id, retry=False)
+            return read_worksheet(sheet_name, sheet_id, retry=False)
         raise
 
     try:
@@ -93,7 +93,7 @@ def _read_worksheet(sheet_name, sheet_id, retry=True):
             log_event("GOOGLE_SHEETS_RETRY", logging.WARNING, logger=logger, worksheet=sheet_name)
             time.sleep(1.0)
             init_sheets(force_refresh=True)
-            return _read_worksheet(sheet_name, sheet_id, retry=False)
+            return read_worksheet(sheet_name, sheet_id, retry=False)
         raise
 
 
@@ -102,7 +102,7 @@ def _load_sheet_data_cached(sheet_name, sheet_id, credential_fingerprint):
     del credential_fingerprint
     started = time.monotonic()
     log_event("DATA_PROCESSING_STARTED", logging.INFO, logger=logger, worksheet=sheet_name)
-    values = _read_worksheet(sheet_name, sheet_id)
+    values = read_worksheet(sheet_name, sheet_id)
     start_row = SHEET_CONFIG.get(sheet_name, {"start_row": 1})["start_row"]
     if not values or len(values) < start_row:
         result = pd.DataFrame()
