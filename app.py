@@ -742,10 +742,10 @@ def get_sheet_context():
         if not all_data or len(all_data) < 4:
             return "EQ sheet is connected, but no data rows are currently available."
         total = max(0, len(all_data) - 4)
-        summary = "EQ Sheet has {} records.\\n".format(total)
+        summary = "EQ Sheet has {} records.\n".format(total)
         for row in (all_data[-5:] if len(all_data) > 5 else all_data[4:]):
             if len(row) > 7:
-                summary += "PNR: {}, Train: {}, DOJ: {}\\n".format(
+                summary += "PNR: {}, Train: {}, DOJ: {}\n".format(
                     row[1] if len(row) > 1 else "", row[5] if len(row) > 5 else "",
                     row[7] if len(row) > 7 else "")
         return summary
